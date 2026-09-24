@@ -435,6 +435,302 @@ async function serveCalendar(request, env, calendarId, forceText = false) {
   return new Response(icsContent, { headers });
 }
 
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, character => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[character]);
+}
+
+function decodeCalendarText(value) {
+  return value
+    .replace(/\\[nN]/g, '\n')
+    .replace(/\\,/g, ',')
+    .replace(/\\;/g, ';')
+    .replace(/\\\\/g, '\\');
+}
+
+function parseCalendarDate(value) {
+  const match = value.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$/);
+  if (!match) return null;
+
+  const [, year, month, day, hour = '00', minute = '00', second = '00'] = match;
+  const timestamp = Date.UTC(
+    Number(year), Number(month) - 1, Number(day),
+    Number(hour), Number(minute), Number(second)
+  );
+
+  // CalSnap emits UTC timestamps. Treat date-only values as UTC midnight too.
+  // If a future feed adds a local floating time, UTC is a predictable fallback.
+  return Number.isFinite(timestamp) ? new Date(timestamp) : null;
+}
+
+function parseCalendarEvents(icsContent) {
+  const lines = icsContent.replace(/\r\n[ \t]|\n[ \t]|\r[ \t]/g, '').split(/\r\n|\n|\r/);
+  const events = [];
+  let currentEvent = null;
+
+  for (const line of lines) {
+    if (line === 'BEGIN:VEVENT') {
+      currentEvent = {};
+      continue;
+    }
+
+    if (line === 'END:VEVENT') {
+      if (currentEvent) events.push(currentEvent);
+      currentEvent = null;
+      continue;
+    }
+
+    if (!currentEvent) continue;
+    const separator = line.indexOf(':');
+    if (separator < 0) continue;
+
+    const property = line.slice(0, separator).split(';', 1)[0].toUpperCase();
+    const value = line.slice(separator + 1);
+    if (['SUMMARY', 'LOCATION'].includes(property)) {
+      currentEvent[property.toLowerCase()] = decodeCalendarText(value);
+    } else if (property === 'DTSTART' || property === 'DTEND') {
+      currentEvent[property.toLowerCase()] = parseCalendarDate(value);
+    }
+  }
+
+  return events;
+}
+
+function previewHtmlResponse(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
+function renderPreviewError(title, message, status) {
+  return previewHtmlResponse(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${escapeHtml(title)} · CalSnap</title>
+  <style>
+    body{margin:0;background:#f4f7fb;color:#17212b;font:16px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+    main{max-width:680px;margin:12vh auto;padding:0 1.25rem}
+    article{background:#fff;border:1px solid #dce4ec;border-radius:1rem;padding:2rem;box-shadow:0 12px 40px #17324d0d}
+    a{color:#075fc4}
+  </style>
+</head>
+<body><main><article><p>CalSnap Calendar Preview</p><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></article></main></body>
+</html>`, status);
+}
+
+function renderCalendarPreview({ calendarName, feedUrl, events }) {
+  const subscribeUrl = feedUrl.replace(/^https:/, 'webcal:');
+
+  const eventMarkup = events.length ? events.map(event => {
+    const start = event.dtstart;
+    const end = event.dtend;
+    const startIso = start.toISOString();
+    const endIso = end instanceof Date && Number.isFinite(end.getTime()) ? end.toISOString() : '';
+    const dateLabel = start.toLocaleDateString('en-US', {
+      weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC',
+    });
+    const startTimeLabel = start.toLocaleTimeString('en-US', {
+      hour: 'numeric', minute: '2-digit', timeZone: 'UTC',
+    });
+    const endTimeLabel = end instanceof Date && Number.isFinite(end.getTime())
+      ? end.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' })
+      : '';
+    const location = event.location
+      ? `<p class="event-location">${escapeHtml(event.location).replace(/\r\n|\r|\n/g, '<br>')}</p>`
+      : '';
+
+    return `<li class="event-card">
+      <div class="event-when">
+        <time class="event-date" datetime="${escapeHtml(startIso)}" data-start="${escapeHtml(startIso)}">${escapeHtml(dateLabel)}</time>
+        <time class="event-clock" datetime="${escapeHtml(startIso)}" data-start="${escapeHtml(startIso)}" data-end="${escapeHtml(endIso)}">${escapeHtml(startTimeLabel)}${endTimeLabel ? ` – ${escapeHtml(endTimeLabel)}` : ''}</time>
+      </div>
+      <div class="event-content">
+        <h3>${escapeHtml(event.summary || 'Untitled event')}</h3>
+        ${location}
+      </div>
+    </li>`;
+  }).join('') : '<li class="empty-state"><h3>No upcoming events</h3><p>There are no events in this calendar during the next 90 days.</p></li>';
+
+  return previewHtmlResponse(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f7fb">
+  <title>${escapeHtml(calendarName)} · Calendar Preview</title>
+  <style>
+    :root{color-scheme:light;--ink:#17212b;--muted:#647484;--blue:#0866d8;--blue-dark:#064a9b;--pale:#eaf3ff;--line:#dce4ec;--surface:#fff}
+    *{box-sizing:border-box}
+    body{margin:0;background:#f4f7fb;color:var(--ink);font:16px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+    .shell{max-width:900px;margin:0 auto;padding:2rem 1.25rem 4rem}
+    .brand{display:flex;align-items:center;gap:.7rem;color:var(--ink);font-weight:700;letter-spacing:.015em}
+    .brand img{width:34px;height:34px;object-fit:contain}
+    .hero{padding:2.25rem 0 1.5rem}
+    .eyebrow{margin:0 0 .5rem;color:var(--blue);font-size:.76rem;font-weight:750;letter-spacing:.12em;text-transform:uppercase}
+    h1{margin:0;font-size:clamp(2rem,7vw,3.25rem);line-height:1.08;letter-spacing:-.04em;overflow-wrap:anywhere}
+    .panel{background:var(--surface);border:1px solid var(--line);border-radius:1rem;box-shadow:0 12px 40px #17324d0d}
+    .feeds{padding:1rem;margin-bottom:2rem}
+    .feed-row{display:grid;grid-template-columns:auto auto minmax(0,1fr);align-items:center;gap:.6rem}
+    .button,.copy-button{display:inline-flex;justify-content:center;align-items:center;min-height:2.3rem;padding:.45rem .8rem;border:1px solid var(--blue);border-radius:.55rem;background:var(--blue);color:#fff;text-decoration:none;font:inherit;font-size:.82rem;font-weight:600;line-height:1.2;white-space:nowrap;cursor:pointer}
+    .button:hover,.copy-button:hover{background:var(--blue-dark);border-color:var(--blue-dark);color:#fff}
+    .copy-button{background:var(--pale);border-color:transparent;color:var(--blue-dark)}
+    .copy-button.copied{background:#198754;color:#fff}
+    .feed-url{display:block;min-width:0;padding:.55rem .65rem;border-radius:.45rem;background:#f3f7fb;color:#33475b;font:.76rem/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+    .feed-url:focus-visible,.button:focus-visible,.copy-button:focus-visible{outline:3px solid #8fc1ff;outline-offset:2px}
+    .events-heading{display:flex;align-items:end;justify-content:space-between;gap:1rem;margin:0 0 .85rem}
+    .events-heading h2{margin:0;font-size:1.1rem;letter-spacing:-.015em}
+    .events-heading p{margin:.15rem 0 0;color:var(--muted);font-size:.88rem}
+    .event-list{display:grid;gap:.75rem;margin:0;padding:0;list-style:none}
+    .event-card{display:grid;grid-template-columns:minmax(130px,190px) minmax(0,1fr);gap:1.15rem;padding:1.15rem 1.25rem}
+    .event-when{align-self:start;color:#405466;font-size:.86rem}
+    .event-date,.event-clock{display:block}
+    .event-date{font-weight:700}
+    .event-clock{margin-top:.2rem;color:var(--muted)}
+    .event-content{min-width:0}
+    .event-content h3{margin:0 0 .45rem;font-size:1.08rem;line-height:1.3;overflow-wrap:anywhere}
+    .event-location{margin:.35rem 0 0;color:#536474;font-size:.9rem;overflow-wrap:anywhere}
+    .empty-state{padding:2rem;text-align:center;background:var(--surface);border:1px solid var(--line);border-radius:1rem}
+    .empty-state h3{margin:0 0 .3rem}
+    .empty-state p{margin:0;color:var(--muted)}
+    .footer{padding-top:1.5rem;color:#82909d;text-align:center;font-size:.8rem}
+    @media(max-width:650px){.shell{padding:1.2rem .85rem 3rem}.hero{padding-top:1.8rem}.feed-row{grid-template-columns:auto auto minmax(0,1fr)}.feed-url{grid-column:1/-1;grid-row:2}.event-card{grid-template-columns:1fr;gap:.65rem}.events-heading{align-items:start;flex-direction:column}}
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <div class="brand"><img src="/calsnap-icon.png" alt=""><span>CalSnap</span></div>
+    <header class="hero">
+      <p class="eyebrow">Calendar preview</p>
+      <h1>${escapeHtml(calendarName)}</h1>
+    </header>
+
+    <section class="panel feeds" aria-label="Calendar subscription">
+      <div class="feed-row">
+        <a class="button" href="${escapeHtml(subscribeUrl)}">Subscribe</a>
+        <button class="copy-button" type="button" data-copy-url="${escapeHtml(feedUrl)}">Copy</button>
+        <code class="feed-url" role="button" tabindex="0" aria-label="Copy calendar URL" data-copy-url="${escapeHtml(feedUrl)}">${escapeHtml(feedUrl)}</code>
+      </div>
+    </section>
+
+    <section aria-labelledby="events-title">
+      <div class="events-heading"><div><h2 id="events-title">Events</h2><p>Showing events in the next 90 days.</p></div><span>${events.length} ${events.length === 1 ? 'event' : 'events'}</span></div>
+      <ol class="event-list">${eventMarkup}</ol>
+    </section>
+    <footer class="footer">Calendar links are ready to use in your calendar app.</footer>
+  </main>
+  <script>
+    document.querySelectorAll('.event-card').forEach(card => {
+      const date = card.querySelector('.event-date');
+      const clock = card.querySelector('.event-clock');
+      const start = new Date(clock.dataset.start);
+      if (Number.isNaN(start.getTime())) return;
+      date.textContent = new Intl.DateTimeFormat(undefined, {
+        weekday: 'long', month: 'long', day: 'numeric', year: 'numeric',
+      }).format(start);
+      const timeOptions = { hour: 'numeric', minute: '2-digit' };
+      let label = new Intl.DateTimeFormat(undefined, timeOptions).format(start);
+      if (clock.dataset.end) {
+        const end = new Date(clock.dataset.end);
+        if (!Number.isNaN(end.getTime())) {
+          label += ' – ' + new Intl.DateTimeFormat(undefined, timeOptions).format(end);
+        }
+      }
+      clock.textContent = label;
+    });
+
+    async function copyCalendarUrl(value, button) {
+      try {
+        await navigator.clipboard.writeText(value);
+      } catch (error) {
+        const textArea = document.createElement('textarea');
+        textArea.value = value;
+        textArea.style.position = 'fixed';
+        textArea.style.opacity = '0';
+        document.body.appendChild(textArea);
+        textArea.select();
+        document.execCommand('copy');
+        textArea.remove();
+      }
+      if (button) {
+        const originalText = button.textContent;
+        button.textContent = 'Copied';
+        button.classList.add('copied');
+        setTimeout(() => { button.textContent = originalText; button.classList.remove('copied'); }, 1800);
+      }
+    }
+    document.querySelectorAll('[data-copy-url]').forEach(element => {
+      element.addEventListener('click', () => copyCalendarUrl(element.dataset.copyUrl, element.matches('button') ? element : null));
+      if (element.matches('code')) element.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); copyCalendarUrl(element.dataset.copyUrl); }
+      });
+    });
+  </script>
+</body>
+</html>`);
+}
+
+async function serveCalendarPreview(request, env, calendarId) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+  }
+
+  const tokenData = await parseCalendarToken(calendarId, env);
+  if (!tokenData || !tokenData.teamId || !['all', 'games'].includes(tokenData.filterType)) {
+    return renderPreviewError('Calendar not found', 'This calendar link is invalid or has expired.', 404);
+  }
+
+  const teamId = tokenData.teamId;
+  const customTeamName = await env[KV_NAMESPACE].get(`custom_team_name_${teamId}`);
+  const calendarName = customTeamName || 'CalSnap Calendar';
+
+  const feedUrl = new URL(request.url);
+  feedUrl.pathname = `/${calendarId}.ics`;
+  const feedRequest = new Request(feedUrl, {
+    method: 'GET',
+    headers: { Accept: 'text/calendar' },
+  });
+  const feedResponse = await serveCalendar(feedRequest, env, calendarId, true);
+  if (!feedResponse.ok) {
+    const status = feedResponse.status === 401 ? 503 : feedResponse.status;
+    const title = feedResponse.status === 401 ? 'Calendar temporarily unavailable' : 'Could not load calendar';
+    const message = feedResponse.status === 401
+      ? 'The calendar could not be refreshed right now. Please try again shortly.'
+      : 'CalSnap could not load this calendar. Please try again shortly.';
+    return renderPreviewError(title, message, status);
+  }
+
+  const icsContent = await feedResponse.text();
+  const now = Date.now();
+  const horizon = now + 90 * 24 * 60 * 60 * 1000;
+  const events = parseCalendarEvents(icsContent)
+    .filter(event => event.dtstart instanceof Date && Number.isFinite(event.dtstart.getTime()))
+    .filter(event => event.dtstart.getTime() >= now && event.dtstart.getTime() <= horizon)
+    .sort((a, b) => a.dtstart.getTime() - b.dtstart.getTime());
+
+  const html = renderCalendarPreview({
+    calendarName,
+    feedUrl: new URL(`/${calendarId}.ics`, new URL(request.url).origin).toString(),
+    events,
+  });
+
+  if (request.method === 'HEAD') {
+    return new Response(null, { status: html.status, headers: html.headers });
+  }
+  return html;
+}
+
 /**
  * Generates calendar token for team/filter combination.
  */
@@ -952,6 +1248,12 @@ export default {
     // Handle API requests
     if (path.startsWith('/api/')) {
       return handleApiRequest(request, env);
+    }
+
+    // Handle public calendar previews, e.g. /{calendar-token}/preview
+    const previewMatch = path.match(/^\/([^/]+)\/preview\/?$/);
+    if (previewMatch) {
+      return serveCalendarPreview(request, env, previewMatch[1]);
     }
 
     // Handle iCalendar requests (public, no auth required)

@@ -568,6 +568,7 @@
                         <label>All Events:</label>
                         <div class="calendar-row">
                             <a href="${team.calendars.all.replace('https://', 'webcal://')}" role="button" class="secondary">Subscribe</a>
+                            ${team.calendars.all.endsWith('.ics') ? `<a href="${team.calendars.all.replace(/\.ics$/, '/preview')}" role="button" class="secondary" target="_blank" rel="noopener">Preview</a>` : ''}
                             <button onclick="copyToClipboard('${team.calendars.all}', this)" class="copy-button">Copy URL</button>
                             <code onclick="selectText(this)">${team.calendars.all}</code>
                         </div>
@@ -577,6 +578,7 @@
                         <label>Games Only:</label>
                         <div class="calendar-row">
                             <a href="${team.calendars.games.replace('https://', 'webcal://')}" role="button" class="secondary">Subscribe</a>
+                            ${team.calendars.games.endsWith('.ics') ? `<a href="${team.calendars.games.replace(/\.ics$/, '/preview')}" role="button" class="secondary" target="_blank" rel="noopener">Preview</a>` : ''}
                             <button onclick="copyToClipboard('${team.calendars.games}', this)" class="copy-button">Copy URL</button>
                             <code onclick="selectText(this)">${team.calendars.games}</code>
                         </div>
