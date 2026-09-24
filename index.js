@@ -10,6 +10,8 @@ const KV_NAMESPACE = 'CALSNAP_CALENDAR_STORE';
 const TEAMSNAP_OAUTH_URL = 'https://auth.teamsnap.com/oauth/authorize';
 const TEAMSNAP_TOKEN_URL = 'https://auth.teamsnap.com/oauth/token';
 const TEAMSNAP_API_URL = 'https://api.teamsnap.com/v3';
+const SETTINGS_SESSION_COOKIE = 'calsnap_settings_session';
+const SETTINGS_SESSION_TTL_SECONDS = 60 * 60 * 24 * 14;
 
 // Thrown by fetchTeamSnapData when tokens are missing or rejected by TeamSnap.
 // Distinct from a null return, which signals a non-auth API failure.
@@ -807,7 +809,7 @@ function generateEventTitleSync(event, customTeamName, actualTeamName, removeOpp
 /**
  * Helper function to fetch data from TeamSnap API, handling token refresh.
  */
-async function fetchTeamSnapData(endpoint, env) {
+async function fetchTeamSnapResponse(endpoint, env, options = {}) {
   let accessToken = await env[KV_NAMESPACE].get('oauth_access_token');
 
   if (!accessToken) {
@@ -819,33 +821,60 @@ async function fetchTeamSnapData(endpoint, env) {
     }
   }
 
-  const response = await fetch(`${TEAMSNAP_API_URL}${endpoint}`, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Accept': 'application/json',
-    },
-  });
+  const requestWithToken = token => {
+    const headers = new Headers(options.headers || {});
+    headers.set('Authorization', `Bearer ${token}`);
+    if (!headers.has('Accept')) headers.set('Accept', 'application/json');
+
+    const url = endpoint.startsWith('http') ? endpoint : `${TEAMSNAP_API_URL}${endpoint}`;
+    return fetch(url, { ...options, headers });
+  };
+
+  const response = await requestWithToken(accessToken);
 
   if (response.status === 401) {
     console.log('Token rejected, attempting refresh...');
     const newTokens = await refreshAccessToken(env);
     if (newTokens) {
-      const retryResponse = await fetch(`${TEAMSNAP_API_URL}${endpoint}`, {
-        headers: {
-          Authorization: `Bearer ${newTokens.access_token}`,
-          'Accept': 'application/json',
-        },
-      });
+      const retryResponse = await requestWithToken(newTokens.access_token);
       if (retryResponse.status === 401) {
         await clearAuthTokens(env);
         throw new AuthError('Token invalid after refresh');
       }
-      return retryResponse.ok ? await retryResponse.json() : null;
+      return retryResponse;
     }
     throw new AuthError('Token refresh failed');
   }
 
+  return response;
+}
+
+async function fetchTeamSnapData(endpoint, env) {
+  const response = await fetchTeamSnapResponse(endpoint, env);
   return response.ok ? await response.json() : null;
+}
+
+function getTeamSnapItemFields(item) {
+  return Object.fromEntries((item?.data || []).map(field => [field.name, field.value]));
+}
+
+function normalizeReminderPreference(value) {
+  return ['team', 'member', 'none'].includes(value) ? value : 'team';
+}
+
+async function loadTeamScheduleReminders(teamId, env) {
+  const response = await fetchTeamSnapData(
+    `/members_preferences/search?team_id=${encodeURIComponent(teamId)}`,
+    env
+  );
+  const preferenceItem = response?.collection?.items?.[0];
+  if (!preferenceItem) return null;
+
+  const fields = getTeamSnapItemFields(preferenceItem);
+  return {
+    game: normalizeReminderPreference(fields.game_reminder_preference),
+    event: normalizeReminderPreference(fields.event_reminder_preference),
+  };
 }
 
 /**
@@ -936,6 +965,38 @@ async function isAuthenticated(env) {
   return true;
 }
 
+function getCookieValue(request, cookieName) {
+  const cookieHeader = request.headers.get('Cookie') || '';
+  const prefix = `${cookieName}=`;
+  const cookie = cookieHeader.split(';').map(value => value.trim())
+    .find(value => value.startsWith(prefix));
+  return cookie ? cookie.slice(prefix.length) : null;
+}
+
+async function getSettingsSessionId(request, env) {
+  const sessionId = getCookieValue(request, SETTINGS_SESSION_COOKIE);
+  if (!sessionId || !/^[0-9a-f-]{36}$/i.test(sessionId) || !env.ALLOWED_USER_EMAIL) return null;
+
+  const sessionEmail = await env[KV_NAMESPACE].get(`settings_session:${sessionId}`);
+  return sessionEmail === env.ALLOWED_USER_EMAIL ? sessionId : null;
+}
+
+async function hasSettingsSession(request, env) {
+  return !!(await getSettingsSessionId(request, env));
+}
+
+async function clearSettingsSessions(env) {
+  let cursor;
+  do {
+    const options = cursor
+      ? { prefix: 'settings_session:', cursor }
+      : { prefix: 'settings_session:' };
+    const page = await env[KV_NAMESPACE].list(options);
+    await Promise.all(page.keys.map(key => env[KV_NAMESPACE].delete(key.name)));
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+}
+
 /**
  * Start OAuth authorization flow.
  */
@@ -989,7 +1050,28 @@ async function handleOAuthCallback(request, env) {
 
     const tokenData = await response.json();
 
-    // Store tokens
+    // Check the account before replacing the shared TeamSnap token.
+    const userResponse = await fetch(`${TEAMSNAP_API_URL}/me`, {
+      headers: {
+        Authorization: `Bearer ${tokenData.access_token}`,
+        'Accept': 'application/json',
+      },
+    });
+
+    if (!userResponse.ok) {
+      return new Response('Could not verify the TeamSnap account', { status: 502 });
+    }
+
+    const userData = await userResponse.json();
+    const user = userData?.collection?.items?.[0];
+    const userFields = getTeamSnapItemFields(user);
+    if (!env.ALLOWED_USER_EMAIL || userFields.email !== env.ALLOWED_USER_EMAIL) {
+      return new Response('This TeamSnap account is not authorized to use CalSnap.', { status: 403 });
+    }
+
+    // Store OAuth tokens only after confirming the configured owner account.
+    await clearAuthTokens(env);
+    await clearSettingsSessions(env);
     await env[KV_NAMESPACE].put('oauth_access_token', tokenData.access_token, {
       expirationTtl: tokenData.expires_in
     });
@@ -998,25 +1080,23 @@ async function handleOAuthCallback(request, env) {
       await env[KV_NAMESPACE].put('oauth_refresh_token', tokenData.refresh_token);
     }
 
-    // Store expiry time
     const expiresAt = Date.now() + (tokenData.expires_in * 1000);
     await env[KV_NAMESPACE].put('oauth_expires_at', expiresAt.toString());
+    await env[KV_NAMESPACE].put('oauth_user_info', JSON.stringify(userData));
 
-    // Get user info
-    const userResponse = await fetch(`${TEAMSNAP_API_URL}/me`, {
-      headers: {
-        Authorization: `Bearer ${tokenData.access_token}`,
-        'Accept': 'application/json',
-      },
+    const sessionId = crypto.randomUUID();
+    await env[KV_NAMESPACE].put(`settings_session:${sessionId}`, userFields.email, {
+      expirationTtl: SETTINGS_SESSION_TTL_SECONDS,
     });
 
-    if (userResponse.ok) {
-      const userData = await userResponse.json();
-      await env[KV_NAMESPACE].put('oauth_user_info', JSON.stringify(userData));
-    }
-
     console.log('OAuth successful, redirecting to settings');
-    return Response.redirect(`${workerUrl}/settings`, 302);
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: `${workerUrl}/settings`,
+        'Set-Cookie': `${SETTINGS_SESSION_COOKIE}=${sessionId}; Path=/; Max-Age=${SETTINGS_SESSION_TTL_SECONDS}; HttpOnly; Secure; SameSite=Lax`,
+      },
+    });
 
   } catch (error) {
     console.error('OAuth callback error:', error);
@@ -1035,8 +1115,8 @@ async function handleApiRequest(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
 
-  // Check authentication for API requests
-  if (!(await isAuthenticated(env))) {
+  // Require both the connected TeamSnap account and its browser owner session.
+  if (!(await hasSettingsSession(request, env)) || !(await isAuthenticated(env))) {
     return new Response(JSON.stringify({ error: 'Not authenticated', auth_required: true }), {
       status: 401,
       headers: { 'Content-Type': 'application/json' }
@@ -1049,6 +1129,10 @@ async function handleApiRequest(request, env) {
 
   if (path === '/api/team-settings') {
     return handleTeamSettingsApi(request, env);
+  }
+
+  if (path === '/api/team-reminders') {
+    return handleTeamRemindersApi(request, env);
   }
 
   return new Response('Not Found', { status: 404 });
@@ -1103,6 +1187,7 @@ async function handleTeamsApi(request, env) {
       // Get custom team name and opponent name removal setting
       const customName = await env[KV_NAMESPACE].get(`custom_team_name_${teamData.id}`);
       const removeOpponentNames = await env[KV_NAMESPACE].get(`remove_opponent_names_${teamData.id}`);
+      const scheduleReminders = await loadTeamScheduleReminders(teamData.id, env);
 
       // Generate calendar tokens
       const allEventsToken = await generateCalendarToken(teamData.id, 'all', env, teamData.name);
@@ -1126,6 +1211,7 @@ async function handleTeamsApi(request, env) {
         seasonName: teamData.season_name || null,
         customName: customName,
         removeOpponentNames: removeOpponentNames === 'true',
+        scheduleReminders,
         calendars: {
           all: `${workerUrl}/${allEventsToken}.ics`,
           games: `${workerUrl}/${gamesOnlyToken}.ics`
@@ -1236,6 +1322,160 @@ async function handleTeamSettingsApi(request, env) {
   return new Response('Method Not Allowed', { status: 405 });
 }
 
+/**
+ * Save personal game and event reminder preferences to the TeamSnap member profile.
+ */
+async function handleTeamRemindersApi(request, env) {
+  if (request.method !== 'POST') {
+    return new Response('Method Not Allowed', { status: 405 });
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return new Response(JSON.stringify({ error: 'Invalid JSON body' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return new Response(JSON.stringify({ error: 'Invalid reminder preferences' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  const teamId = String(body.teamId || '').trim();
+  if (!/^\d+$/.test(teamId)) {
+    return new Response(JSON.stringify({ error: 'A valid teamId is required' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  const validPreferences = new Set(['team', 'member', 'none']);
+  const updates = {};
+  if (body.gameReminderPreference !== undefined) {
+    if (!validPreferences.has(body.gameReminderPreference)) {
+      return new Response(JSON.stringify({ error: 'Invalid game reminder preference' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    updates.game_reminder_preference = body.gameReminderPreference;
+  }
+  if (body.eventReminderPreference !== undefined) {
+    if (!validPreferences.has(body.eventReminderPreference)) {
+      return new Response(JSON.stringify({ error: 'Invalid event reminder preference' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    updates.event_reminder_preference = body.eventReminderPreference;
+  }
+  if (Object.keys(updates).length === 0) {
+    return new Response(JSON.stringify({ error: 'No reminder preferences were provided' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  try {
+    const userData = await fetchTeamSnapData('/me', env);
+    const user = userData?.collection?.items?.[0];
+    const userFields = getTeamSnapItemFields(user);
+    const userEmail = userFields.email;
+    const userId = userFields.id;
+
+    if (!env.ALLOWED_USER_EMAIL || userEmail !== env.ALLOWED_USER_EMAIL) {
+      return new Response(JSON.stringify({ error: 'Access denied' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    // Confirm this team is one of the authorized user's active teams before
+    // writing through the shared TeamSnap OAuth token.
+    const teamsResponse = await fetchTeamSnapData(
+      `/teams/active?user_id=${encodeURIComponent(userId)}`,
+      env
+    );
+    const hasTeam = (teamsResponse?.collection?.items || []).some(team =>
+      String(getTeamSnapItemFields(team).id) === teamId
+    );
+    if (!hasTeam) {
+      return new Response(JSON.stringify({ error: 'Team not found' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const preferencesResponse = await fetchTeamSnapData(
+      `/members_preferences/search?team_id=${encodeURIComponent(teamId)}`,
+      env
+    );
+    const preferenceItem = preferencesResponse?.collection?.items?.[0];
+    if (!preferenceItem?.href) {
+      return new Response(JSON.stringify({ error: 'TeamSnap reminder preferences are unavailable' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const itemUrl = new URL(preferenceItem.href);
+    const apiBase = new URL(TEAMSNAP_API_URL);
+    if (itemUrl.origin !== apiBase.origin || !itemUrl.pathname.startsWith(`${apiBase.pathname}/`)) {
+      return new Response(JSON.stringify({ error: 'Invalid TeamSnap preference URL' }), {
+        status: 502,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const fields = Object.entries(updates).map(([name, value]) => ({ name, value }));
+    fields.push({ name: 'type', value: 'member_preferences' });
+    const saveResponse = await fetchTeamSnapResponse(itemUrl.toString(), env, {
+      method: 'PUT',
+      headers: {
+        Accept: 'application/vnd.collection+json',
+        'Content-Type': 'application/vnd.collection+json',
+      },
+      body: JSON.stringify({ template: { data: fields } }),
+    });
+
+    if (!saveResponse.ok) {
+      console.error('TeamSnap reminder preference update failed:', saveResponse.status);
+      return new Response(JSON.stringify({ error: 'TeamSnap could not save these reminder preferences' }), {
+        status: saveResponse.status === 403 ? 403 : 502,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response(JSON.stringify({
+      success: true,
+      scheduleReminders: {
+        game: updates.game_reminder_preference,
+        event: updates.event_reminder_preference,
+      },
+    }), {
+      headers: { 'Content-Type': 'application/json' },
+    });
+  } catch (error) {
+    if (error instanceof AuthError) {
+      return new Response(JSON.stringify({ error: 'Not authenticated', auth_required: true }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    console.error('Team reminder settings error:', error);
+    return new Response(JSON.stringify({ error: 'Failed to save reminder preferences' }), {
+      status: 500,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+}
+
 // =============================================================================
 // MAIN REQUEST HANDLER
 // =============================================================================
@@ -1275,7 +1515,10 @@ export default {
 
     // Handle logout
     if (path === '/logout') {
-      await clearAuthTokens(env);
+      if (await getSettingsSessionId(request, env)) {
+        await clearSettingsSessions(env);
+        await clearAuthTokens(env);
+      }
       return new Response(`<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1292,12 +1535,17 @@ export default {
     <a href="/" role="button">Sign back in</a>
   </main>
 </body>
-</html>`, { headers: { 'Content-Type': 'text/html;charset=UTF-8' } });
+</html>`, {
+        headers: {
+          'Content-Type': 'text/html;charset=UTF-8',
+          'Set-Cookie': `${SETTINGS_SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`,
+        },
+      });
     }
 
     // Handle root page - smart routing
     if (path === '/') {
-      const authenticated = await isAuthenticated(env);
+      const authenticated = await hasSettingsSession(request, env) && await isAuthenticated(env);
       if (authenticated) {
         return Response.redirect(`${url.origin}/settings`, 302);
       } else {
@@ -1307,7 +1555,7 @@ export default {
 
     // Handle settings page
     if (path === '/settings') {
-      const authenticated = await isAuthenticated(env);
+      const authenticated = await hasSettingsSession(request, env) && await isAuthenticated(env);
       if (!authenticated) {
         return startOAuth(request, env);
       }
@@ -1317,7 +1565,7 @@ export default {
     }
 
     // Default: serve landing page or redirect to auth
-    const authenticated = await isAuthenticated(env);
+    const authenticated = await hasSettingsSession(request, env) && await isAuthenticated(env);
     if (authenticated) {
       return Response.redirect(`${url.origin}/settings`, 302);
     } else {

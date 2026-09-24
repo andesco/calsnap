@@ -273,6 +273,77 @@
             margin-bottom: 0.75rem;
         }
 
+        .reminder-settings {
+            border-top: 1px solid var(--pico-muted-border-color);
+            margin: 1rem 0;
+            padding-top: 1rem;
+        }
+
+        .reminder-settings h4 {
+            font-size: 1rem;
+            margin: 0 0 0.25rem;
+        }
+
+        .reminder-description {
+            color: var(--pico-muted-color);
+            font-size: 0.8125rem;
+            margin: 0 0 0.75rem;
+        }
+
+        .reminder-row {
+            display: grid;
+            grid-template-columns: minmax(8rem, 1fr) minmax(12rem, 16rem);
+            align-items: center;
+            gap: 0.75rem;
+            margin-bottom: 0.5rem;
+        }
+
+        .reminder-row label {
+            font-size: 0.875rem;
+            font-weight: 500;
+            margin: 0;
+        }
+
+        .reminder-row select {
+            font-size: 0.875rem;
+            height: auto;
+            margin: 0;
+            padding: 0.375rem 2rem 0.375rem 0.75rem;
+        }
+
+        .reminder-actions {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            margin-top: 0.75rem;
+        }
+
+        .reminder-actions button {
+            font-size: 0.75rem;
+            margin: 0;
+            padding: 0.375rem 1rem;
+            width: 7.5em;
+        }
+
+        .reminder-actions button.saved {
+            background: var(--blue-95);
+            border-color: transparent;
+            color: var(--blue-40);
+        }
+
+        .reminder-status {
+            color: #b42318;
+            font-size: 0.8125rem;
+            margin: 0;
+        }
+
+        @media (max-width: 600px) {
+            .reminder-row {
+                grid-template-columns: 1fr;
+                gap: 0.25rem;
+            }
+        }
+
         .calendar-group label {
             font-size: 0.875rem;
             font-weight: 500;
@@ -404,6 +475,7 @@
                     seasonName: 'Winter 2025',
                     customName: 'Leafs',
                     removeOpponentNames: false,
+                    scheduleReminders: { game: 'team', event: 'member' },
                     calendars: {
                         all: 'https://calsnap.workers.dev/calendar/abc123',
                         games: 'https://calsnap.workers.dev/calendar/abc123?type=games'
@@ -416,6 +488,7 @@
                     seasonName: 'Winter 2025',
                     customName: '',
                     removeOpponentNames: true,
+                    scheduleReminders: { game: 'none', event: 'team' },
                     calendars: {
                         all: 'https://calsnap.workers.dev/calendar/def456',
                         games: 'https://calsnap.workers.dev/calendar/def456?type=games'
@@ -524,6 +597,12 @@
                 section.className = 'team-section';
 
                 const includeOpponent = !team.removeOpponentNames;
+                const gameReminder = ['team', 'member', 'none'].includes(team.scheduleReminders?.game)
+                    ? team.scheduleReminders.game
+                    : 'team';
+                const eventReminder = ['team', 'member', 'none'].includes(team.scheduleReminders?.event)
+                    ? team.scheduleReminders.event
+                    : 'team';
 
                 const metaParts = [team.seasonName].filter(Boolean);
                 const metaHtml = metaParts.length
@@ -563,6 +642,33 @@
                         <button onclick="saveTeamSettings('${team.id}')" id="save-btn-${team.id}" class="saved" disabled>✓ Saved</button>
                         <span class="example-text-content">${getExampleText(team, includeOpponent)}</span>
                     </p>
+
+                    <div class="reminder-settings">
+                        <h4>Schedule reminder emails</h4>
+                        <p class="reminder-description">Choose how TeamSnap sends your automatic game and event reminders. This does not affect schedule changes or team messages.</p>
+                        ${team.scheduleReminders ? `
+                            <div class="reminder-row">
+                                <label for="game-reminder-${team.id}">Game reminders</label>
+                                <select id="game-reminder-${team.id}" data-original-value="${gameReminder}" onchange="handleReminderPreferenceChange('${team.id}')">
+                                    <option value="team" ${gameReminder === 'team' ? 'selected' : ''}>Use team default</option>
+                                    <option value="member" ${gameReminder === 'member' ? 'selected' : ''}>Send reminder email</option>
+                                    <option value="none" ${gameReminder === 'none' ? 'selected' : ''}>Don't send reminder email</option>
+                                </select>
+                            </div>
+                            <div class="reminder-row">
+                                <label for="event-reminder-${team.id}">Event reminders</label>
+                                <select id="event-reminder-${team.id}" data-original-value="${eventReminder}" onchange="handleReminderPreferenceChange('${team.id}')">
+                                    <option value="team" ${eventReminder === 'team' ? 'selected' : ''}>Use team default</option>
+                                    <option value="member" ${eventReminder === 'member' ? 'selected' : ''}>Send reminder email</option>
+                                    <option value="none" ${eventReminder === 'none' ? 'selected' : ''}>Don't send reminder email</option>
+                                </select>
+                            </div>
+                            <div class="reminder-actions">
+                                <button type="button" id="reminder-save-btn-${team.id}" class="saved" disabled onclick="saveReminderPreferences('${team.id}')">✓ Saved</button>
+                                <p class="reminder-status" id="reminder-status-${team.id}" role="status" aria-live="polite"></p>
+                            </div>
+                        ` : '<p class="reminder-description">Reminder preferences could not be loaded from TeamSnap.</p>'}
+                    </div>
 
                     <div class="calendar-group">
                         <label>All Events:</label>
@@ -725,6 +831,75 @@
                     saveBtn.textContent = 'Save';
                     saveBtn.disabled = false;
                 }, 2500);
+            }
+        }
+
+        function handleReminderPreferenceChange(teamId) {
+            const gameSelect = document.getElementById(`game-reminder-${teamId}`);
+            const eventSelect = document.getElementById(`event-reminder-${teamId}`);
+            const saveBtn = document.getElementById(`reminder-save-btn-${teamId}`);
+            const hasChanges = gameSelect.value !== gameSelect.dataset.originalValue ||
+                eventSelect.value !== eventSelect.dataset.originalValue;
+
+            saveBtn.textContent = hasChanges ? 'Save' : '✓ Saved';
+            saveBtn.disabled = !hasChanges;
+            saveBtn.classList.toggle('saved', !hasChanges);
+            document.getElementById(`reminder-status-${teamId}`).textContent = '';
+        }
+
+        async function saveReminderPreferences(teamId) {
+            const gameSelect = document.getElementById(`game-reminder-${teamId}`);
+            const eventSelect = document.getElementById(`event-reminder-${teamId}`);
+            const saveBtn = document.getElementById(`reminder-save-btn-${teamId}`);
+            const status = document.getElementById(`reminder-status-${teamId}`);
+            const gameReminderPreference = gameSelect.value;
+            const eventReminderPreference = eventSelect.value;
+
+            saveBtn.disabled = true;
+            saveBtn.setAttribute('aria-busy', 'true');
+            saveBtn.textContent = 'Saving…';
+            status.textContent = '';
+
+            if (isPreviewMode) {
+                gameSelect.dataset.originalValue = gameReminderPreference;
+                eventSelect.dataset.originalValue = eventReminderPreference;
+                saveBtn.textContent = '✓ Saved';
+                saveBtn.setAttribute('aria-busy', 'false');
+                saveBtn.classList.add('saved');
+                return;
+            }
+
+            try {
+                const response = await fetch('/api/team-reminders', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        teamId,
+                        gameReminderPreference,
+                        eventReminderPreference
+                    })
+                });
+                const result = await response.json();
+
+                if (response.status === 401 || result.auth_required) {
+                    window.location.href = '/';
+                    return;
+                }
+                if (!response.ok || !result.success) {
+                    throw new Error(result.error || 'Could not save reminder preferences.');
+                }
+
+                gameSelect.dataset.originalValue = gameReminderPreference;
+                eventSelect.dataset.originalValue = eventReminderPreference;
+                saveBtn.textContent = '✓ Saved';
+                saveBtn.classList.add('saved');
+            } catch (error) {
+                status.textContent = error.message || 'Could not save reminder preferences.';
+                saveBtn.textContent = 'Save';
+                saveBtn.disabled = false;
+                saveBtn.classList.remove('saved');
+            } finally {
+                saveBtn.setAttribute('aria-busy', 'false');
             }
         }
 
