@@ -274,12 +274,16 @@
         }
 
         .reminder-settings {
+            margin-bottom: 1rem;
+        }
+
+        .calendar-settings {
             border-top: 1px solid var(--pico-muted-border-color);
-            margin: 1rem 0;
             padding-top: 1rem;
         }
 
-        .reminder-settings h4 {
+        .reminder-settings h4,
+        .calendar-settings h4 {
             font-size: 1rem;
             margin: 0 0 0.25rem;
         }
@@ -619,40 +623,8 @@
                 section.innerHTML = `
                     <h3>${team.name}${metaHtml ? `<br>${metaHtml}` : ''}</h3>
 
-                    <div class="field-group">
-                        <label for="custom-name-${team.id}">Custom Team Name:</label>
-                        <div class="field-group-row">
-                            <input
-                                type="text"
-                                id="custom-name-${team.id}"
-                                value="${team.customName || ''}"
-                                placeholder="${team.name}"
-                                data-original-value="${team.customName || ''}"
-                                oninput="updateExample('${team.id}')"
-                            >
-                            <button onclick="resetTeamName('${team.id}')" id="reset-btn-${team.id}" class="reset-button">Reset</button>
-                        </div>
-                    </div>
-
-                    <div class="field-row">
-                        <label for="include-opponent-${team.id}">Include Opponent Names in Event Titles</label>
-                        <input
-                            type="checkbox"
-                            id="include-opponent-${team.id}"
-                            ${includeOpponent ? 'checked' : ''}
-                            data-original-checked="${includeOpponent}"
-                            role="switch"
-                            onchange="handleCheckboxChange('${team.id}');"
-                        >
-                    </div>
-
-                    <p class="example-text" id="example-${team.id}" data-team-name="${team.name}">
-                        <button onclick="saveTeamSettings('${team.id}')" id="save-btn-${team.id}" class="saved" disabled>✓ Saved</button>
-                        <span class="example-text-content">${getExampleText(team, includeOpponent)}</span>
-                    </p>
-
                     <div class="reminder-settings">
-                        <h4>Schedule reminder emails</h4>
+                        <h4>Reminder Emails</h4>
                         <p class="reminder-description">Choose how TeamSnap sends your automatic game and event reminders. This does not affect schedule changes or team messages.</p>
                         ${team.scheduleReminders ? `
                             <div class="reminder-row">
@@ -678,23 +650,58 @@
                         ` : '<p class="reminder-description">Reminder preferences could not be loaded from TeamSnap.</p>'}
                     </div>
 
-                    <div class="calendar-group">
-                        <label>All Events:</label>
-                        <div class="calendar-row">
-                            <a href="${team.calendars.all.replace('https://', 'webcal://')}" role="button" class="secondary">Subscribe</a>
-                            ${team.calendars.all.endsWith('.ics') ? `<a href="${team.calendars.all.replace(/\.ics$/, '/preview')}" role="button" class="secondary" target="_blank" rel="noopener">Preview</a>` : ''}
-                            <button onclick="copyToClipboard('${team.calendars.all}', this)" class="copy-button">Copy URL</button>
-                            <code onclick="selectText(this)">${team.calendars.all}</code>
+                    <div class="calendar-settings">
+                        <h4>Calendar</h4>
+                        <div class="field-group">
+                            <label for="custom-name-${team.id}">Custom Team Name:</label>
+                            <div class="field-group-row">
+                                <input
+                                    type="text"
+                                    id="custom-name-${team.id}"
+                                    value="${team.customName || ''}"
+                                    placeholder="${team.name}"
+                                    data-original-value="${team.customName || ''}"
+                                    oninput="updateExample('${team.id}')"
+                                >
+                                <button onclick="resetTeamName('${team.id}')" id="reset-btn-${team.id}" class="reset-button">Reset</button>
+                            </div>
                         </div>
-                    </div>
 
-                    <div class="calendar-group">
-                        <label>Games Only:</label>
-                        <div class="calendar-row">
-                            <a href="${team.calendars.games.replace('https://', 'webcal://')}" role="button" class="secondary">Subscribe</a>
-                            ${team.calendars.games.endsWith('.ics') ? `<a href="${team.calendars.games.replace(/\.ics$/, '/preview')}" role="button" class="secondary" target="_blank" rel="noopener">Preview</a>` : ''}
-                            <button onclick="copyToClipboard('${team.calendars.games}', this)" class="copy-button">Copy URL</button>
-                            <code onclick="selectText(this)">${team.calendars.games}</code>
+                        <div class="field-row">
+                            <label for="include-opponent-${team.id}">Include Opponent Names in Event Titles</label>
+                            <input
+                                type="checkbox"
+                                id="include-opponent-${team.id}"
+                                ${includeOpponent ? 'checked' : ''}
+                                data-original-checked="${includeOpponent}"
+                                role="switch"
+                                onchange="handleCheckboxChange('${team.id}');"
+                            >
+                        </div>
+
+                        <p class="example-text" id="example-${team.id}" data-team-name="${team.name}">
+                            <button onclick="saveTeamSettings('${team.id}')" id="save-btn-${team.id}" class="saved" disabled>✓ Saved</button>
+                            <span class="example-text-content">${getExampleText(team, includeOpponent)}</span>
+                        </p>
+
+                        <div class="calendar-group">
+                            <label>All Events:</label>
+                            <div class="calendar-row">
+                                <a href="${team.calendars.all.replace('https://', 'webcal://')}" role="button" class="secondary">Subscribe</a>
+                                ${team.calendars.all.endsWith('.ics') ? `<a href="${team.calendars.all.replace(/\.ics$/, '/preview')}" role="button" class="secondary" target="_blank" rel="noopener">Preview</a>` : ''}
+                                <button onclick="copyToClipboard('${team.calendars.all}', this)" class="copy-button">Copy URL</button>
+                                <code onclick="selectText(this)">${team.calendars.all}</code>
+                            </div>
+                        </div>
+
+                        <div class="calendar-group">
+                            <label>Games Only:</label>
+                            <div class="calendar-row">
+                                <a href="${team.calendars.games.replace('https://', 'webcal://')}" role="button" class="secondary">Subscribe</a>
+                                ${team.calendars.games.endsWith('.ics') ? `<a href="${team.calendars.games.replace(/\.ics$/, '/preview')}" role="button" class="secondary" target="_blank" rel="noopener">Preview</a>` : ''}
+                                <button onclick="copyToClipboard('${team.calendars.games}', this)" class="copy-button">Copy URL</button>
+                                <code onclick="selectText(this)">${team.calendars.games}</code>
+                            </div>
                         </div>
                     </div>
                 `;
@@ -894,6 +901,17 @@
                     return;
                 }
                 if (!response.ok || !result.success) {
+                    if (result.reauthorize_url === '/auth') {
+                        status.textContent = `${result.error} `;
+                        const reconnectLink = document.createElement('a');
+                        reconnectLink.href = '/auth';
+                        reconnectLink.textContent = 'Reconnect TeamSnap';
+                        status.appendChild(reconnectLink);
+                        saveBtn.textContent = 'Save';
+                        saveBtn.disabled = false;
+                        saveBtn.classList.remove('saved');
+                        return;
+                    }
                     throw new Error(result.error || 'Could not save reminder preferences.');
                 }
 

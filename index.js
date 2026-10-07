@@ -1008,6 +1008,7 @@ function startOAuth(request, env) {
     client_id: TEAMSNAP_CLIENT_ID,
     redirect_uri: `${workerUrl}/auth-callback`,
     response_type: 'code',
+    scope: 'read write',
   });
 
   const authorizationUrl = `${TEAMSNAP_OAUTH_URL}?${params.toString()}`;
@@ -1436,7 +1437,7 @@ async function handleTeamRemindersApi(request, env) {
     const fields = Object.entries(updates).map(([name, value]) => ({ name, value }));
     fields.push({ name: 'type', value: 'member_preferences' });
     const saveResponse = await fetchTeamSnapResponse(itemUrl.toString(), env, {
-      method: 'PUT',
+      method: 'PATCH',
       headers: {
         Accept: 'application/vnd.collection+json',
         'Content-Type': 'application/vnd.collection+json',
@@ -1446,7 +1447,10 @@ async function handleTeamRemindersApi(request, env) {
 
     if (!saveResponse.ok) {
       console.error('TeamSnap reminder preference update failed:', saveResponse.status);
-      return new Response(JSON.stringify({ error: 'TeamSnap could not save these reminder preferences' }), {
+      return new Response(JSON.stringify(saveResponse.status === 403 ? {
+        error: 'Reconnect TeamSnap to grant permission to save reminder preferences, then try saving again.',
+        reauthorize_url: '/auth',
+      } : { error: 'TeamSnap could not save these reminder preferences' }), {
         status: saveResponse.status === 403 ? 403 : 502,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -1511,6 +1515,11 @@ export default {
     // Handle OAuth callback
     if (path === '/auth-callback') {
       return handleOAuthCallback(request, env);
+    }
+
+    // Allow an existing session to reconnect with the permissions needed to save reminders.
+    if (path === '/auth') {
+      return startOAuth(request, env);
     }
 
     // Handle logout
