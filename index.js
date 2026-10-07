@@ -612,7 +612,7 @@ function renderCalendarPreview({ calendarName, feedUrl, events }) {
 </head>
 <body>
   <main class="shell">
-    <div class="brand"><img src="/calsnap-icon.png" alt=""><span>CalSnap</span></div>
+    <div class="brand"><img src="/calsnap-icon.svg" alt=""><span>CalSnap</span></div>
     <header class="hero">
       <p class="eyebrow">Calendar preview</p>
       <h1>${escapeHtml(calendarName)}</h1>
@@ -1538,7 +1538,7 @@ export default {
 </head>
 <body>
   <main class="container" style="max-width:480px;margin-top:4rem;text-align:center;">
-    <img src="/calsnap-icon.png" alt="CalSnap" width="64" height="64" style="margin-bottom:1rem;">
+    <img src="/calsnap-icon.svg" alt="CalSnap" width="64" height="64" style="margin-bottom:1rem;">
     <h2>You've been signed out</h2>
     <p>Your CalSnap session has been cleared.</p>
     <a href="/" role="button">Sign back in</a>
