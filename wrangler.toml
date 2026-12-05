@@ -13,6 +13,15 @@ binding = "ASSETS"
 # pattern = "calsnap.example.com"
 # custom_domain = true
 
+# Holds the shared TeamSnap tokens
+[[durable_objects.bindings]]
+name = "TEAMSNAP_AUTH"
+class_name = "TeamSnapAuth"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TeamSnapAuth"]
+
 [[kv_namespaces]]
 binding = "CALSNAP_CALENDAR_STORE"
 

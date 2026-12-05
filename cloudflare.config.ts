@@ -1,4 +1,4 @@
-import { bindings, defineConfig } from "cf/config";
+import { bindings, defineConfig, exports } from "cf/config";
 
 /**
  * Secret-like files were detected but not read or migrated: .env.local. Only `secrets.required` entries are migrated.
@@ -23,6 +23,13 @@ const template = defineConfig({
 			TEAMSNAP_CLIENT_SECRET: bindings.secret(),
 			CALSNAP_CALENDAR_STORE: bindings.kv(),
 			ASSETS: bindings.assets(),
+			TEAMSNAP_AUTH: bindings.durableObject({
+				worker: "calsnap",
+				exportName: "TeamSnapAuth",
+			}),
+		},
+		exports: {
+			TeamSnapAuth: exports.durableObject({ storage: "sqlite" }),
 		},
 	},
 });

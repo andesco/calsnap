@@ -179,12 +179,12 @@ If CalSnap asks you to reconnect, use **Reconnect TeamSnap** (or visit `/auth`) 
 
 ## Authentication
 
-CalSnap uses TeamSnap OAuth. On first visit the worker redirects you to TeamSnap to authorize, then stores tokens in Cloudflare KV.
+CalSnap uses TeamSnap OAuth. On first visit the worker redirects you to TeamSnap to authorize, then stores tokens in a Cloudflare Durable Object, which refreshes them one request at a time.
 
 - **Login:** visit the root URL — you’ll be redirected to TeamSnap automatically.
-- **Logout:** visit `/logout` to clear your session and restart the OAuth flow.
+- **Logout:** visit `/logout` to clear your session. When the connection owner (the first allowed email) logs out, CalSnap also removes the shared TeamSnap tokens and all other sessions.
 
-If your tokens become stale or are revoked by TeamSnap, the worker detects the invalid 401 response, clears the stored tokens, and redirects you back to the login flow automatically.
+If your tokens become stale, the worker refreshes them. It clears them, and asks you to sign in again, only when TeamSnap rejects them. A temporary TeamSnap failure keeps the connection.
 
 &nbsp;
 
@@ -210,6 +210,8 @@ The repository has two public templates:
 When you change a binding, variable name, or compatibility date, change both files. The KV binding has no ID in either file, so that Cloudflare can [create the namespace automatically](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning). Do not add an empty `id`. Do not commit real values to these files.
 
 To use your own values with `cf`, create `cloudflare.local.config.ts` with the same default export as `cloudflare.config.ts`. It is gitignored. `npm run deploy:local` and `npm run dev:local` require it. When it exists, `npm run deploy` stops, so that the blank template values cannot replace your own. Only a missing file is ignored by the template; an error inside it stops the command.
+
+Use one tool to deploy a given Worker. The two files declare the Durable Object differently, and a change of tool on a live Worker is not tested.
 
 Wrangler requires Node.js 22 or later. `cf` requires Node.js 22.23, 24.22, or 26.12, or a later release in the same major version.
 

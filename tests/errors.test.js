@@ -2,17 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
-
-const source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
-  .replace('export default {', 'globalThis.worker = {');
-
-function runtime(fetch = async () => { throw new Error('Unexpected upstream request'); }) {
-  const context = vm.createContext({ Request, Response, Headers, URL, URLSearchParams,
-    TextEncoder, TextDecoder, crypto: globalThis.crypto, fetch,
-    console: { log() {}, warn() {}, error() {} } });
-  vm.runInContext(source, context);
-  return context;
-}
+import { runtime, authNamespace } from './runtime.js';
 
 function user(email) {
   return { collection: { items: [{ data: [
@@ -181,6 +171,7 @@ test('additional allowed accounts can sign in without replacing the calendar con
     put: async (key, value) => writes.push({ key, value }),
     delete() { assert.fail('Guest sign-in must not clear the owner connection or existing sessions'); },
   } };
+  env.TEAMSNAP_AUTH = authNamespace(context, env, { accessToken: 'existing-owner-token' });
   const response = await context.worker.fetch(new Request('https://example.com/auth-callback?code=test'), env);
   assert.equal(response.status, 302);
   assert.equal(response.headers.get('Location'), 'https://example.com/settings');
@@ -205,8 +196,9 @@ test('owner sign-in can still update the shared TeamSnap connection', async () =
     put: async (key, value) => writes.set(key, value), delete: async () => {},
     list: async () => ({ keys: [], list_complete: true }),
   } };
+  env.TEAMSNAP_AUTH = authNamespace(context, env);
   const response = await context.worker.fetch(new Request('https://example.com/auth-callback?code=test'), env);
   assert.equal(response.status, 302);
-  assert.equal(writes.get('oauth_access_token'), 'owner-token');
-  assert.equal(writes.get('oauth_refresh_token'), 'owner-refresh-token');
+  assert.equal(env.TEAMSNAP_AUTH.stored().accessToken, 'owner-token');
+  assert.equal(env.TEAMSNAP_AUTH.stored().refreshToken, 'owner-refresh-token');
 });

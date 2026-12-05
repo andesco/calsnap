@@ -17,6 +17,136 @@ const SETTINGS_SESSION_TTL_SECONDS = 60 * 60 * 24 * 14;
 // Distinct from a null return, which signals a non-auth API failure.
 class AuthError extends Error {}
 
+// Thrown when a token refresh fails for a reason that may pass (outage, rate
+// limit, network). The stored connection is kept, so the request can be retried.
+class UnavailableError extends Error {}
+
+const TOKEN_REFRESH_TIMEOUT_MS = 10000;
+const LEGACY_AUTH_KEYS = ['oauth_access_token', 'oauth_refresh_token', 'oauth_expires_at'];
+
+function toStoredAuth(tokenData, previousRefreshToken) {
+  return {
+    accessToken: tokenData.access_token,
+    refreshToken: tokenData.refresh_token || previousRefreshToken || null,
+    expiresAt: tokenData.expires_in ? Date.now() + tokenData.expires_in * 1000 : null,
+  };
+}
+
+/**
+ * Durable Object that owns the shared TeamSnap tokens.
+ * Every read, refresh, sign-in and sign-out runs one at a time. The queue is
+ * necessary because other requests can reach the object during a token fetch.
+ */
+export class TeamSnapAuth {
+  constructor(state, env) {
+    this.storage = state.storage;
+    this.env = env;
+    this.queue = Promise.resolve();
+  }
+
+  async fetch(request) {
+    const { operation, ...args } = await request.json();
+    const result = this.queue.then(() => {
+      if (operation === 'getToken') return this.getToken(args.rejectedToken);
+      if (operation === 'connect') return this.save(toStoredAuth(args.tokenData));
+      if (operation === 'disconnect') return this.save({});
+      if (operation === 'invalidate') return this.invalidate(args.accessToken);
+      throw new Error(`Unknown auth operation: ${operation}`);
+    });
+    this.queue = result.catch(() => {});
+    return Response.json((await result) || {});
+  }
+
+  // An empty object means signed out. A missing record means that tokens from
+  // an earlier version may still be in KV, so import them once.
+  async load() {
+    const stored = await this.storage.get('auth');
+    if (stored) return stored;
+    const [accessToken, refreshToken, expiresAt] = await Promise.all(
+      LEGACY_AUTH_KEYS.map(key => this.env[KV_NAMESPACE].get(key))
+    );
+    const auth = { accessToken, refreshToken, expiresAt: Number(expiresAt) || null };
+    await this.save(auth);
+    return auth;
+  }
+
+  async save(auth) {
+    await this.storage.put('auth', auth);
+    await Promise.all(LEGACY_AUTH_KEYS.map(key => this.env[KV_NAMESPACE].delete(key)));
+  }
+
+  // Only clear the connection if the rejected token is still the current one.
+  async invalidate(accessToken) {
+    const auth = await this.load();
+    if (auth.accessToken === accessToken) await this.save({});
+  }
+
+  async getToken(rejectedToken) {
+    const auth = await this.load();
+    const expired = auth.expiresAt && Date.now() >= auth.expiresAt;
+    if (auth.accessToken && !expired && auth.accessToken !== rejectedToken) {
+      return { status: 'ok', accessToken: auth.accessToken };
+    }
+    if (!auth.refreshToken) {
+      await this.save({});
+      return { status: 'signed_out' };
+    }
+
+    let response;
+    let body;
+    try {
+      response = await fetch(TEAMSNAP_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: auth.refreshToken,
+          client_id: this.env.TEAMSNAP_CLIENT_ID,
+          client_secret: this.env.TEAMSNAP_CLIENT_SECRET,
+        }),
+        signal: AbortSignal.timeout(TOKEN_REFRESH_TIMEOUT_MS),
+      });
+      body = await response.json();
+    } catch (error) {
+      console.error('Error refreshing token:', response?.status, error);
+      // A rejected grant must be identified by its body, so keep the tokens.
+      return { status: 'unavailable' };
+    }
+
+    if (response.ok && body?.access_token) {
+      const next = toStoredAuth(body, auth.refreshToken);
+      await this.save(next);
+      console.log('Token refreshed successfully');
+      return { status: 'ok', accessToken: next.accessToken };
+    }
+
+    console.error('Token refresh failed:', response.status, body?.error);
+    if ((response.status === 400 || response.status === 401) && body?.error === 'invalid_grant') {
+      await this.save({});
+      return { status: 'signed_out' };
+    }
+    return { status: 'unavailable' };
+  }
+}
+
+async function callTeamSnapAuth(env, operation, args = {}) {
+  const namespace = env.TEAMSNAP_AUTH;
+  const stub = namespace.get(namespace.idFromName('shared'));
+  const response = await stub.fetch('https://teamsnap-auth/', {
+    method: 'POST',
+    body: JSON.stringify({ operation, ...args }),
+  });
+  if (!response.ok) throw new Error(`TeamSnap auth operation failed: ${operation}`);
+  return response.json();
+}
+
+// Returns null when signed out. Pass the token TeamSnap rejected to replace it.
+async function getAccessToken(env, rejectedToken) {
+  const result = await callTeamSnapAuth(env, 'getToken', { rejectedToken });
+  if (result.status === 'unavailable') throw new UnavailableError('Token refresh is unavailable');
+  return result.status === 'ok' ? result.accessToken : null;
+}
+
 // Fold by UTF-8 octets, without splitting a Unicode character (RFC 5545).
 function foldCalendarLine(line) {
   const encoder = new TextEncoder();
@@ -149,18 +279,6 @@ async function serveCalendar(request, env, calendarId, forceText = false) {
     }
   }
 
-  let accessToken = await env[KV_NAMESPACE].get('oauth_access_token');
-
-  // If the access token is expired, try to refresh it
-  if (!accessToken) {
-    const newTokens = await refreshAccessToken(env);
-    if (newTokens) {
-      accessToken = newTokens.access_token;
-    } else {
-      return errorResponse(request, 'Calendar temporarily unavailable', 'The calendar connection has expired. The calendar owner needs to reconnect TeamSnap in CalSnap.', 401);
-    }
-  }
-
   // Fetch team data to get the actual team name
   let actualTeamName = null;
   try {
@@ -174,14 +292,7 @@ async function serveCalendar(request, env, calendarId, forceText = false) {
 
   let eventsData;
   try {
-    const apiUrl = `${TEAMSNAP_API_URL}/events/search?team_id=${teamId}`;
-
-    const teamEventsResponse = await fetch(apiUrl, {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Accept': 'application/json',
-      },
-    });
+    const teamEventsResponse = await fetchTeamSnapResponse(`/events/search?team_id=${teamId}`, env);
 
     if (!teamEventsResponse.ok) {
       const errorText = await teamEventsResponse.text();
@@ -192,6 +303,12 @@ async function serveCalendar(request, env, calendarId, forceText = false) {
     eventsData = await teamEventsResponse.json();
   } catch (error) {
     console.error('Error fetching team events:', error);
+    if (error instanceof AuthError) {
+      return errorResponse(request, 'Calendar temporarily unavailable', 'The calendar connection has expired. The calendar owner needs to reconnect TeamSnap in CalSnap.', 401);
+    }
+    if (error instanceof UnavailableError) {
+      return errorResponse(request, 'Calendar temporarily unavailable', 'CalSnap could not renew its TeamSnap connection. Please try again shortly.', 503);
+    }
     return errorResponse(request, 'Could not load calendar', 'CalSnap could not reach TeamSnap. Please try again shortly.', 502);
   }
 
@@ -844,16 +961,8 @@ function generateEventTitleSync(event, customTeamName, actualTeamName, removeOpp
  * Helper function to fetch data from TeamSnap API, handling token refresh.
  */
 async function fetchTeamSnapResponse(endpoint, env, options = {}) {
-  let accessToken = await env[KV_NAMESPACE].get('oauth_access_token');
-
-  if (!accessToken) {
-    const newTokens = await refreshAccessToken(env);
-    if (newTokens) {
-      accessToken = newTokens.access_token;
-    } else {
-      throw new AuthError('No valid access token');
-    }
-  }
+  const accessToken = await getAccessToken(env);
+  if (!accessToken) throw new AuthError('No valid access token');
 
   const requestWithToken = token => {
     const headers = new Headers(options.headers || {});
@@ -868,16 +977,14 @@ async function fetchTeamSnapResponse(endpoint, env, options = {}) {
 
   if (response.status === 401) {
     console.log('Token rejected, attempting refresh...');
-    const newTokens = await refreshAccessToken(env);
-    if (newTokens) {
-      const retryResponse = await requestWithToken(newTokens.access_token);
-      if (retryResponse.status === 401) {
-        await clearAuthTokens(env);
-        throw new AuthError('Token invalid after refresh');
-      }
-      return retryResponse;
+    const newToken = await getAccessToken(env, accessToken);
+    if (!newToken) throw new AuthError('Token refresh failed');
+    const retryResponse = await requestWithToken(newToken);
+    if (retryResponse.status === 401) {
+      await callTeamSnapAuth(env, 'invalidate', { accessToken: newToken });
+      throw new AuthError('Token invalid after refresh');
     }
-    throw new AuthError('Token refresh failed');
+    return retryResponse;
   }
 
   return response;
@@ -911,69 +1018,6 @@ async function loadTeamScheduleReminders(teamId, env) {
   };
 }
 
-/**
- * Refreshes the access token using the refresh token.
- */
-async function clearAuthTokens(env) {
-  await Promise.all([
-    env[KV_NAMESPACE].delete('oauth_access_token'),
-    env[KV_NAMESPACE].delete('oauth_refresh_token'),
-    env[KV_NAMESPACE].delete('oauth_expires_at'),
-  ]);
-}
-
-async function refreshAccessToken(env) {
-  const refreshToken = await env[KV_NAMESPACE].get('oauth_refresh_token');
-  if (!refreshToken) {
-    console.log('No refresh token available');
-    await clearAuthTokens(env);
-    return null;
-  }
-
-  try {
-    const response = await fetch(TEAMSNAP_TOKEN_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: new URLSearchParams({
-        grant_type: 'refresh_token',
-        refresh_token: refreshToken,
-        client_id: env.TEAMSNAP_CLIENT_ID,
-        client_secret: env.TEAMSNAP_CLIENT_SECRET,
-      }),
-    });
-
-    if (response.ok) {
-      const tokenData = await response.json();
-
-      // Store new tokens
-      await env[KV_NAMESPACE].put('oauth_access_token', tokenData.access_token, {
-        expirationTtl: tokenData.expires_in
-      });
-
-      if (tokenData.refresh_token) {
-        await env[KV_NAMESPACE].put('oauth_refresh_token', tokenData.refresh_token);
-      }
-
-      // Store expiry time
-      const expiresAt = Date.now() + (tokenData.expires_in * 1000);
-      await env[KV_NAMESPACE].put('oauth_expires_at', expiresAt.toString());
-
-      console.log('Token refreshed successfully');
-      return tokenData;
-    } else {
-      console.error('Token refresh failed:', response.status);
-      await clearAuthTokens(env);
-      return null;
-    }
-  } catch (error) {
-    console.error('Error refreshing token:', error);
-    await clearAuthTokens(env);
-    return null;
-  }
-}
-
 // =============================================================================
 // SIMPLE OAUTH IMPLEMENTATION
 // =============================================================================
@@ -982,21 +1026,7 @@ async function refreshAccessToken(env) {
  * Check if user is authenticated.
  */
 async function isAuthenticated(env) {
-  const accessToken = await env[KV_NAMESPACE].get('oauth_access_token');
-  const expiresAt = await env[KV_NAMESPACE].get('oauth_expires_at');
-
-  if (!accessToken) {
-    return false;
-  }
-
-  // Check if token is expired
-  if (expiresAt && Date.now() > parseInt(expiresAt)) {
-    // Try to refresh
-    const newTokens = await refreshAccessToken(env);
-    return !!newTokens;
-  }
-
-  return true;
+  return !!(await getAccessToken(env));
 }
 
 function getAllowedUserEmails(env) {
@@ -1119,18 +1149,8 @@ async function handleOAuthCallback(request, env) {
     // The first permitted account owns the shared calendar connection. Additional
     // permitted accounts get settings sessions without replacing its credentials.
     if (userFields.email.trim().toLowerCase() === getAllowedUserEmails(env)[0]) {
-      await clearAuthTokens(env);
       await clearSettingsSessions(env);
-      await env[KV_NAMESPACE].put('oauth_access_token', tokenData.access_token, {
-        expirationTtl: tokenData.expires_in
-      });
-
-      if (tokenData.refresh_token) {
-        await env[KV_NAMESPACE].put('oauth_refresh_token', tokenData.refresh_token);
-      }
-
-      const expiresAt = Date.now() + (tokenData.expires_in * 1000);
-      await env[KV_NAMESPACE].put('oauth_expires_at', expiresAt.toString());
+      await callTeamSnapAuth(env, 'connect', { tokenData });
       await env[KV_NAMESPACE].put('oauth_user_info', JSON.stringify(userData));
     } else if (!(await isAuthenticated(env))) {
       return errorResponse(request, 'Calendar connection needs attention', 'The CalSnap owner needs to reconnect TeamSnap before you can use these settings. Please contact the owner and try again afterward.', 503);
@@ -1542,7 +1562,9 @@ export default {
       response = await handleRequest(request, env, ctx);
     } catch (error) {
       console.error('CalSnap request failed:', error);
-      response = errorResponse(request, 'Something went wrong', 'CalSnap could not complete this request. Please try again shortly. If the problem continues, contact the CalSnap owner.', 500);
+      response = error instanceof UnavailableError
+        ? errorResponse(request, 'TeamSnap is not responding', 'CalSnap could not renew its TeamSnap connection. Please try again shortly.', 503)
+        : errorResponse(request, 'Something went wrong', 'CalSnap could not complete this request. Please try again shortly. If the problem continues, contact the CalSnap owner.', 500);
     }
     if (response.status >= 400 && request.headers.get('Accept')?.includes('text/html') &&
         response.headers.get('Content-Type')?.includes('application/json')) {
@@ -1604,9 +1626,17 @@ async function handleRequest(request, env, ctx) {
 
     // Handle logout
     if (path === '/logout') {
-      if (await getSettingsSessionId(request, env)) {
-        await clearSettingsSessions(env);
-        await clearAuthTokens(env);
+      const sessionId = await getSettingsSessionId(request, env);
+      if (sessionId) {
+        const sessionKey = `settings_session:${sessionId}`;
+        const email = await env[KV_NAMESPACE].get(sessionKey);
+        // Only the connection owner can disconnect the shared calendar.
+        if (email?.trim().toLowerCase() === getAllowedUserEmails(env)[0]) {
+          await clearSettingsSessions(env);
+          await callTeamSnapAuth(env, 'disconnect');
+        } else {
+          await env[KV_NAMESPACE].delete(sessionKey);
+        }
       }
       return new Response(`<!DOCTYPE html>
 <html lang="en">
