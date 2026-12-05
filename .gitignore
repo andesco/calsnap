@@ -16,6 +16,7 @@ build/
 package/
 tmp/
 wrangler.local.toml
+cloudflare.local.config.ts
 
 # Environment Variables
 .env
@@ -30,3 +31,4 @@ wrangler.local.toml
 .DS_Store
 .claude/
 AGENTS.md
+.cloudflare/

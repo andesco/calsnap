@@ -99,22 +99,18 @@ Try the [CalSnap settings demo](https://andesco.github.io/calsnap/) to see how y
 
 #### option B: Wrangler CLI
 
-1. Create a [Cloudflare Workers KV](https://developers.cloudflare.com/kv/) namespace with Wrangler CLI and note the new namespace ID:
+1. Clone the repository:
     ```bash
     git clone https://github.com/andesco/calsnap.git
     cd calsnap
-    wrangler kv namespace create "CALSNAP_CALENDAR_STORE"
+    npm install
     ```
 
-2. Update `wrangler.toml` with the new KV namespace ID and set your environment variables:
-    ```toml wrangler.toml
-    [[kv_namespaces]]
-    binding = "CALSNAP_CALENDAR_STORE"
-    id = "{new KV namespace ID}"
-    ```
+2. Set your environment variables in `wrangler.toml`, then deploy: \
+   `npx wrangler deploy` \
+   Wrangler creates the KV namespace and writes its ID to `wrangler.toml`. Do not commit that ID to a public repository.
 
-3. Deploy with Wrangler CLI: \
-   `wrangler deploy`
+   To use an existing namespace, copy `wrangler.toml` to `wrangler.local.toml`, add the namespace `id` to the copy, and run `npx wrangler deploy --config wrangler.local.toml`.
 
 > [!Note]
 > Note the URL of your new worker: \
@@ -186,6 +182,19 @@ If your tokens become stale or are revoked by TeamSnap, the worker detects the i
 - **`TEAMSNAP_CLIENT_SECRET`**
   - Encrypted Secret
   - Client Secret from your TeamSnap OAuth application.
+
+## Configuration Files
+
+The repository has two public templates:
+
+- `wrangler.toml`: used by the Deploy to Cloudflare button, `npm run deploy`, and `npm run dev`.
+- `cloudflare.config.ts`: used by the `cf` CLI.
+
+When you change a binding, variable name, or compatibility date, change both files. The KV binding has no ID in either file, so that Cloudflare can [create the namespace automatically](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning). Do not add an empty `id`. Do not commit real values to these files.
+
+To use your own values with `cf`, create `cloudflare.local.config.ts` with the same default export as `cloudflare.config.ts`. It is gitignored. `npm run deploy:local` and `npm run dev:local` require it. When it exists, `npm run deploy` stops, so that the blank template values cannot replace your own. Only a missing file is ignored by the template; an error inside it stops the command.
+
+Wrangler requires Node.js 22 or later. `cf` requires Node.js 22.23, 24.22, or 26.12, or a later release in the same major version.
 
 ## Cache Control
 

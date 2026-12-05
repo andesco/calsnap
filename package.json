@@ -4,17 +4,26 @@
   "description": "Custom TeamSnap calendar integration with Cloudflare Workers",
   "main": "index.js",
   "scripts": {
+    "predeploy": "test ! -f cloudflare.local.config.ts || { echo 'Local config found: use npm run deploy:local' >&2; exit 1; }",
     "deploy": "wrangler deploy",
-    "deploy:local": "wrangler deploy --config wrangler.local.toml",
+    "deploy:local": "test -f cloudflare.local.config.ts && cf deploy",
     "dev": "wrangler dev",
-    "dev:local": "wrangler dev --config wrangler.local.toml",
+    "dev:local": "test -f cloudflare.local.config.ts && cf dev",
     "tail": "wrangler tail",
-    "tail:local": "wrangler tail --config wrangler.local.toml"
+    "tail:local": "wrangler tail calsnap"
   },
-  "keywords": ["teamsnap", "calendar", "cloudflare", "workers", "ical"],
+  "keywords": [
+    "teamsnap",
+    "calendar",
+    "cloudflare",
+    "workers",
+    "ical"
+  ],
   "author": "",
   "license": "MIT",
   "devDependencies": {
-    "wrangler": "^3.0.0"
-  }
+    "cf": "^1.0.0-rc.7",
+    "wrangler": "^4.171.0"
+  },
+  "type": "module"
 }
