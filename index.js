@@ -1,6 +1,6 @@
 /**
  * CalSnap · TeamSnap Custom Calendar
- * Single-user OAuth model with core functionality
+ * Shared calendar connection with email-restricted settings access
  */
 
 // The name of the KV namespace binding in wrangler.toml
@@ -86,7 +86,7 @@ async function serveCalendar(request, env, calendarId, forceText = false) {
   // Parse calendar token to get team info
   const tokenData = await parseCalendarToken(calendarId, env);
   if (!tokenData) {
-    return new Response('Invalid or expired calendar token.', { status: 400 });
+    return errorResponse(request, 'Calendar not found', 'This calendar link is invalid or has expired. Ask the person who shared it for a new link.', 404);
   }
   const { teamId, filterType } = tokenData;
 
@@ -157,7 +157,7 @@ async function serveCalendar(request, env, calendarId, forceText = false) {
     if (newTokens) {
       accessToken = newTokens.access_token;
     } else {
-      return new Response('Calendar access expired. Please re-authenticate.', { status: 401 });
+      return errorResponse(request, 'Calendar temporarily unavailable', 'The calendar connection has expired. The calendar owner needs to reconnect TeamSnap in CalSnap.', 401);
     }
   }
 
@@ -186,13 +186,13 @@ async function serveCalendar(request, env, calendarId, forceText = false) {
     if (!teamEventsResponse.ok) {
       const errorText = await teamEventsResponse.text();
       console.error(`TeamSnap API error for team ${teamId}:`, teamEventsResponse.status, errorText);
-      return new Response(`Error fetching team events: ${teamEventsResponse.status} ${errorText}`, { status: 500 });
+      return errorResponse(request, 'Could not load calendar', 'CalSnap could not load the team schedule from TeamSnap. Please try again shortly.', 502);
     }
 
     eventsData = await teamEventsResponse.json();
   } catch (error) {
     console.error('Error fetching team events:', error);
-    return new Response('Failed to fetch team events', { status: 500 });
+    return errorResponse(request, 'Could not load calendar', 'CalSnap could not reach TeamSnap. Please try again shortly.', 502);
   }
 
   if (!eventsData || !eventsData.collection || !eventsData.collection.items) {
@@ -514,22 +514,56 @@ function previewHtmlResponse(html, status = 200) {
   });
 }
 
-function renderPreviewError(title, message, status) {
-  return previewHtmlResponse(`<!doctype html>
+function renderErrorPage(title, message, status, { actionHref = '/settings', actionLabel = 'Open CalSnap', allow } = {}) {
+  const response = previewHtmlResponse(`<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f7fb">
   <title>${escapeHtml(title)} · CalSnap</title>
   <style>
+    *{box-sizing:border-box}
     body{margin:0;background:#f4f7fb;color:#17212b;font:16px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-    main{max-width:680px;margin:12vh auto;padding:0 1.25rem}
-    article{background:#fff;border:1px solid #dce4ec;border-radius:1rem;padding:2rem;box-shadow:0 12px 40px #17324d0d}
-    a{color:#075fc4}
+    .shell{max-width:760px;margin:0 auto;padding:2rem 1.25rem 4rem}
+    .brand{display:flex;align-items:center;gap:.7rem;font-weight:700;letter-spacing:.015em}
+    .brand img{width:34px;height:34px;object-fit:contain}
+    article{margin-top:2rem;background:#fff;border:1px solid #dce4ec;border-radius:1rem;padding:2rem;box-shadow:0 12px 40px #17324d0d}
+    .eyebrow{margin:0 0 .6rem;color:#647484;font-size:.8rem;font-weight:600}
+    h1{margin:0;font-size:clamp(1.65rem,6vw,2.4rem);line-height:1.15;letter-spacing:-.03em;overflow-wrap:anywhere}
+    .message{margin:1rem 0 1.5rem;color:#536474;overflow-wrap:anywhere}
+    .button{display:inline-flex;justify-content:center;align-items:center;min-height:2.75rem;padding:.6rem 1rem;border-radius:.55rem;background:#006ff5;color:#fff;text-decoration:none;font-size:.9rem;font-weight:600}
+    .button:hover{background:#002e66}
+    .button:focus-visible{outline:3px solid #8fc1ff;outline-offset:3px}
+    @media(max-width:600px){.shell{padding:1.2rem .85rem 3rem}article{padding:1.5rem;margin-top:1.5rem}.button{width:100%}}
   </style>
 </head>
-<body><main><article><p>CalSnap Calendar Preview</p><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></article></main></body>
+<body><main class="shell">
+  <div class="brand"><img src="/calsnap-icon.svg" alt=""><span>CalSnap</span></div>
+  <article aria-labelledby="error-title">
+    <p class="eyebrow">Error ${status}</p>
+    <h1 id="error-title">${escapeHtml(title)}</h1>
+    <p class="message">${escapeHtml(message)}</p>
+    <a class="button" href="${escapeHtml(actionHref)}">${escapeHtml(actionLabel)}</a>
+  </article>
+</main></body>
 </html>`, status);
+  if (allow) response.headers.set('Allow', allow);
+  return response;
+}
+
+function errorResponse(request, title, message, status, options = {}) {
+  if (new URL(request.url).pathname.startsWith('/api/')) {
+    return new Response(JSON.stringify({ error: message, title }), {
+      status,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...(options.allow ? { Allow: options.allow } : {}) },
+    });
+  }
+  // Calendar subscribers expect a feed, while people opening a link need a page.
+  if (/\.(ics|txt)$/.test(new URL(request.url).pathname) && !request.headers.get('Accept')?.includes('text/html')) {
+    return new Response(message, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } });
+  }
+  return renderErrorPage(title, message, status, options);
 }
 
 function renderCalendarPreview({ calendarName, feedUrl, events }) {
@@ -685,12 +719,12 @@ function renderCalendarPreview({ calendarName, feedUrl, events }) {
 
 async function serveCalendarPreview(request, env, calendarId) {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
-    return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+    return errorResponse(request, 'Request not supported', 'Open this calendar link in your browser to view it.', 405, { allow: 'GET, HEAD' });
   }
 
   const tokenData = await parseCalendarToken(calendarId, env);
   if (!tokenData || !tokenData.teamId || !['all', 'games'].includes(tokenData.filterType)) {
-    return renderPreviewError('Calendar not found', 'This calendar link is invalid or has expired.', 404);
+    return renderErrorPage('Calendar not found', 'This calendar link is invalid or has expired.', 404);
   }
 
   const teamId = tokenData.teamId;
@@ -710,7 +744,7 @@ async function serveCalendarPreview(request, env, calendarId) {
     const message = feedResponse.status === 401
       ? 'The calendar could not be refreshed right now. Please try again shortly.'
       : 'CalSnap could not load this calendar. Please try again shortly.';
-    return renderPreviewError(title, message, status);
+    return renderErrorPage(title, message, status);
   }
 
   const icsContent = await feedResponse.text();
@@ -965,6 +999,15 @@ async function isAuthenticated(env) {
   return true;
 }
 
+function getAllowedUserEmails(env) {
+  return String(env.ALLOWED_USER_EMAIL || '').split(',')
+    .map(email => email.trim().toLowerCase()).filter(Boolean);
+}
+
+function isAllowedUserEmail(email, env) {
+  return typeof email === 'string' && getAllowedUserEmails(env).includes(email.trim().toLowerCase());
+}
+
 function getCookieValue(request, cookieName) {
   const cookieHeader = request.headers.get('Cookie') || '';
   const prefix = `${cookieName}=`;
@@ -978,7 +1021,7 @@ async function getSettingsSessionId(request, env) {
   if (!sessionId || !/^[0-9a-f-]{36}$/i.test(sessionId) || !env.ALLOWED_USER_EMAIL) return null;
 
   const sessionEmail = await env[KV_NAMESPACE].get(`settings_session:${sessionId}`);
-  return sessionEmail === env.ALLOWED_USER_EMAIL ? sessionId : null;
+  return isAllowedUserEmail(sessionEmail, env) ? sessionId : null;
 }
 
 async function hasSettingsSession(request, env) {
@@ -1023,7 +1066,7 @@ async function handleOAuthCallback(request, env) {
   const code = url.searchParams.get('code');
 
   if (!code) {
-    return new Response('Missing authorization code', { status: 400 });
+    return errorResponse(request, 'Sign-in was not completed', 'TeamSnap did not complete sign-in. Please try again and approve access to CalSnap.', 400, { actionHref: '/auth', actionLabel: 'Try signing in again' });
   }
 
   try {
@@ -1046,7 +1089,7 @@ async function handleOAuthCallback(request, env) {
     if (!response.ok) {
       const errorText = await response.text();
       console.error('Token exchange failed:', response.status, errorText);
-      return new Response('Authentication failed', { status: 500 });
+      return errorResponse(request, 'Could not sign in', 'CalSnap could not complete your TeamSnap sign-in. Please try again shortly.', 502, { actionHref: '/auth', actionLabel: 'Try signing in again' });
     }
 
     const tokenData = await response.json();
@@ -1060,30 +1103,38 @@ async function handleOAuthCallback(request, env) {
     });
 
     if (!userResponse.ok) {
-      return new Response('Could not verify the TeamSnap account', { status: 502 });
+      return errorResponse(request, 'Could not verify your account', 'CalSnap could not check your TeamSnap account. Please try signing in again shortly.', 502, { actionHref: '/auth', actionLabel: 'Try signing in again' });
     }
 
     const userData = await userResponse.json();
     const user = userData?.collection?.items?.[0];
     const userFields = getTeamSnapItemFields(user);
-    if (!env.ALLOWED_USER_EMAIL || userFields.email !== env.ALLOWED_USER_EMAIL) {
-      return new Response('This TeamSnap account is not authorized to use CalSnap.', { status: 403 });
+    if (!getAllowedUserEmails(env).length) {
+      return errorResponse(request, 'CalSnap is not ready', 'Account access has not been configured. Contact the CalSnap owner for help.', 503);
+    }
+    if (!isAllowedUserEmail(userFields.email, env)) {
+      return errorResponse(request, 'This account does not have access', 'CalSnap is private. The TeamSnap account you signed in with is not permitted to use it. Sign in with an authorized account, or contact the CalSnap owner to request access.', 403, { actionHref: '/auth', actionLabel: 'Try another TeamSnap account' });
     }
 
-    // Store OAuth tokens only after confirming the configured owner account.
-    await clearAuthTokens(env);
-    await clearSettingsSessions(env);
-    await env[KV_NAMESPACE].put('oauth_access_token', tokenData.access_token, {
-      expirationTtl: tokenData.expires_in
-    });
+    // The first permitted account owns the shared calendar connection. Additional
+    // permitted accounts get settings sessions without replacing its credentials.
+    if (userFields.email.trim().toLowerCase() === getAllowedUserEmails(env)[0]) {
+      await clearAuthTokens(env);
+      await clearSettingsSessions(env);
+      await env[KV_NAMESPACE].put('oauth_access_token', tokenData.access_token, {
+        expirationTtl: tokenData.expires_in
+      });
 
-    if (tokenData.refresh_token) {
-      await env[KV_NAMESPACE].put('oauth_refresh_token', tokenData.refresh_token);
+      if (tokenData.refresh_token) {
+        await env[KV_NAMESPACE].put('oauth_refresh_token', tokenData.refresh_token);
+      }
+
+      const expiresAt = Date.now() + (tokenData.expires_in * 1000);
+      await env[KV_NAMESPACE].put('oauth_expires_at', expiresAt.toString());
+      await env[KV_NAMESPACE].put('oauth_user_info', JSON.stringify(userData));
+    } else if (!(await isAuthenticated(env))) {
+      return errorResponse(request, 'Calendar connection needs attention', 'The CalSnap owner needs to reconnect TeamSnap before you can use these settings. Please contact the owner and try again afterward.', 503);
     }
-
-    const expiresAt = Date.now() + (tokenData.expires_in * 1000);
-    await env[KV_NAMESPACE].put('oauth_expires_at', expiresAt.toString());
-    await env[KV_NAMESPACE].put('oauth_user_info', JSON.stringify(userData));
 
     const sessionId = crypto.randomUUID();
     await env[KV_NAMESPACE].put(`settings_session:${sessionId}`, userFields.email, {
@@ -1101,7 +1152,7 @@ async function handleOAuthCallback(request, env) {
 
   } catch (error) {
     console.error('OAuth callback error:', error);
-    return new Response('Authentication failed', { status: 500 });
+    return errorResponse(request, 'Could not sign in', 'CalSnap could not complete your TeamSnap sign-in. Please try again shortly.', 502, { actionHref: '/auth', actionLabel: 'Try signing in again' });
   }
 }
 
@@ -1118,7 +1169,7 @@ async function handleApiRequest(request, env) {
 
   // Require both the connected TeamSnap account and its browser owner session.
   if (!(await hasSettingsSession(request, env)) || !(await isAuthenticated(env))) {
-    return new Response(JSON.stringify({ error: 'Not authenticated', auth_required: true }), {
+    return new Response(JSON.stringify({ error: 'Your CalSnap session has expired. Sign in to TeamSnap again to continue.', auth_required: true }), {
       status: 401,
       headers: { 'Content-Type': 'application/json' }
     });
@@ -1136,7 +1187,7 @@ async function handleApiRequest(request, env) {
     return handleTeamRemindersApi(request, env);
   }
 
-  return new Response('Not Found', { status: 404 });
+  return errorResponse(request, 'Page not found', 'This CalSnap page could not be found. Check the link or return to your settings.', 404);
 }
 
 /**
@@ -1147,7 +1198,7 @@ async function handleTeamsApi(request, env) {
     const userData = await fetchTeamSnapData('/me', env);
 
     if (!userData || !userData.collection || !userData.collection.items || !userData.collection.items[0]) {
-      return new Response(JSON.stringify({ error: 'User data not found' }), {
+      return new Response(JSON.stringify({ error: 'CalSnap could not load your TeamSnap account. Please try again shortly.' }), {
         status: 500,
         headers: { 'Content-Type': 'application/json' }
       });
@@ -1158,18 +1209,18 @@ async function handleTeamsApi(request, env) {
     const userId = user.data.find(d => d.name === 'id')?.value;
 
     // Validate user email against allowed email
-    if (!env.ALLOWED_USER_EMAIL) {
-      return new Response('Access denied: ALLOWED_USER_EMAIL environment variable is required', { status: 403 });
+    if (!getAllowedUserEmails(env).length) {
+      return errorResponse(request, 'CalSnap is not ready', 'Account access has not been configured. Contact the CalSnap owner for help.', 503);
     }
-    if (userEmail !== env.ALLOWED_USER_EMAIL) {
-      return new Response(`Access denied: The email '${userEmail}' is not authorized to use this service.`, { status: 403 });
+    if (!isAllowedUserEmail(userEmail, env)) {
+      return errorResponse(request, 'This account does not have access', 'Your TeamSnap account is not permitted to use CalSnap. Sign in with an authorized account, or contact the CalSnap owner to request access.', 403);
     }
 
     // Get teams
     const teamsResponse = await fetchTeamSnapData(`/teams/active?user_id=${userId}`, env);
 
     if (!teamsResponse || !teamsResponse.collection) {
-      return new Response(JSON.stringify({ error: 'Teams data not found' }), {
+      return new Response(JSON.stringify({ error: 'CalSnap could not load your teams from TeamSnap. Please try again shortly.' }), {
         status: 500,
         headers: { 'Content-Type': 'application/json' }
       });
@@ -1229,13 +1280,13 @@ async function handleTeamsApi(request, env) {
 
   } catch (error) {
     if (error instanceof AuthError) {
-      return new Response(JSON.stringify({ error: 'Not authenticated', auth_required: true }), {
+      return new Response(JSON.stringify({ error: 'Your CalSnap session has expired. Sign in to TeamSnap again to continue.', auth_required: true }), {
         status: 401,
         headers: { 'Content-Type': 'application/json' }
       });
     }
     console.error('Teams API error:', error);
-    return new Response(JSON.stringify({ error: 'Failed to fetch teams' }), {
+    return new Response(JSON.stringify({ error: 'CalSnap could not load your teams. Please try again shortly.' }), {
       status: 500,
       headers: { 'Content-Type': 'application/json' }
     });
@@ -1320,7 +1371,7 @@ async function handleTeamSettingsApi(request, env) {
     });
   }
 
-  return new Response('Method Not Allowed', { status: 405 });
+  return errorResponse(request, 'Request not supported', 'This action does not support that request method.', 405, { allow: 'GET, POST' });
 }
 
 /**
@@ -1328,7 +1379,7 @@ async function handleTeamSettingsApi(request, env) {
  */
 async function handleTeamRemindersApi(request, env) {
   if (request.method !== 'POST') {
-    return new Response('Method Not Allowed', { status: 405 });
+    return errorResponse(request, 'Request not supported', 'Use the reminder settings form to save your preferences.', 405, { allow: 'POST' });
   }
 
   let body;
@@ -1390,8 +1441,8 @@ async function handleTeamRemindersApi(request, env) {
     const userEmail = userFields.email;
     const userId = userFields.id;
 
-    if (!env.ALLOWED_USER_EMAIL || userEmail !== env.ALLOWED_USER_EMAIL) {
-      return new Response(JSON.stringify({ error: 'Access denied' }), {
+    if (!isAllowedUserEmail(userEmail, env)) {
+      return new Response(JSON.stringify({ error: 'Your TeamSnap account is not permitted to use CalSnap. Sign in with an authorized account, or contact the CalSnap owner to request access.' }), {
         status: 403,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -1428,7 +1479,7 @@ async function handleTeamRemindersApi(request, env) {
     const itemUrl = new URL(preferenceItem.href);
     const apiBase = new URL(TEAMSNAP_API_URL);
     if (itemUrl.origin !== apiBase.origin || !itemUrl.pathname.startsWith(`${apiBase.pathname}/`)) {
-      return new Response(JSON.stringify({ error: 'Invalid TeamSnap preference URL' }), {
+      return new Response(JSON.stringify({ error: 'CalSnap could not load your reminder preferences from TeamSnap. Please try again shortly.' }), {
         status: 502,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -1467,7 +1518,7 @@ async function handleTeamRemindersApi(request, env) {
     });
   } catch (error) {
     if (error instanceof AuthError) {
-      return new Response(JSON.stringify({ error: 'Not authenticated', auth_required: true }), {
+      return new Response(JSON.stringify({ error: 'Your CalSnap session has expired. Sign in to TeamSnap again to continue.', auth_required: true }), {
         status: 401,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -1486,12 +1537,41 @@ async function handleTeamRemindersApi(request, env) {
 
 export default {
   async fetch(request, env, ctx) {
+    let response;
+    try {
+      response = await handleRequest(request, env, ctx);
+    } catch (error) {
+      console.error('CalSnap request failed:', error);
+      response = errorResponse(request, 'Something went wrong', 'CalSnap could not complete this request. Please try again shortly. If the problem continues, contact the CalSnap owner.', 500);
+    }
+    if (response.status >= 400 && request.headers.get('Accept')?.includes('text/html') &&
+        response.headers.get('Content-Type')?.includes('application/json')) {
+      const problem = await response.json();
+      const signIn = response.status === 401 || response.status === 403;
+      response = renderErrorPage(problem.title || (signIn ? 'Could not access CalSnap' : 'Could not complete this request'),
+        problem.error, response.status, {
+          actionHref: signIn ? '/auth' : '/settings',
+          actionLabel: signIn ? 'Sign in to TeamSnap' : 'Open CalSnap',
+          allow: response.headers.get('Allow'),
+        });
+    }
+    return request.method === 'HEAD'
+      ? new Response(null, { status: response.status, headers: response.headers })
+      : response;
+  }
+};
+
+async function handleRequest(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
 
     // Handle API requests
     if (path.startsWith('/api/')) {
       return handleApiRequest(request, env);
+    }
+
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return errorResponse(request, 'Request not supported', 'Open this CalSnap page in your browser to continue.', 405, { allow: 'GET, HEAD' });
     }
 
     // Handle public calendar previews, e.g. /{calendar-token}/preview
@@ -1573,12 +1653,5 @@ export default {
       return env.ASSETS.fetch(new Request(`${url.origin}/settings.html`, request));
     }
 
-    // Default: serve landing page or redirect to auth
-    const authenticated = await hasSettingsSession(request, env) && await isAuthenticated(env);
-    if (authenticated) {
-      return Response.redirect(`${url.origin}/settings`, 302);
-    } else {
-      return startOAuth(request, env);
-    }
-  }
-};
+    return errorResponse(request, 'Page not found', 'This CalSnap page could not be found. Check the link or return to your settings.', 404);
+}

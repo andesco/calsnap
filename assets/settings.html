@@ -109,6 +109,32 @@
             font-size: 0.875rem;
         }
 
+        .error-notice {
+            border: 1px solid var(--pico-muted-border-color);
+            border-top: 3px solid var(--orange-50);
+            border-radius: 1rem;
+            padding: 1.5rem;
+            overflow-wrap: anywhere;
+        }
+
+        .error-notice h2 {
+            font-size: 1.25rem;
+            margin-bottom: 0.75rem;
+        }
+
+        .error-actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.75rem;
+        }
+
+        .error-actions button,
+        .error-actions a {
+            width: auto;
+            margin: 0;
+            font-size: 0.875rem;
+        }
+
         .team-section {
             margin-bottom: 2.5rem;
         }
@@ -454,6 +480,15 @@
     <main class="container">
         <article id="loading" aria-busy="true">Loading your teams...</article>
 
+        <article id="load-error" class="error-notice" role="alert" hidden>
+            <h2 id="load-error-title">Could not load your teams</h2>
+            <p id="load-error-message"></p>
+            <div class="error-actions">
+                <button type="button" onclick="loadData()">Try again</button>
+                <a href="/auth" role="button" class="secondary">Sign in to TeamSnap</a>
+            </div>
+        </article>
+
         <div id="content" style="display: none;">
             <div class="user-menu">
                 <div class="user-badge" onclick="toggleUserMenu()" role="button" aria-haspopup="true" aria-expanded="false" id="user-badge-btn">
@@ -512,24 +547,44 @@
         let isPreviewMode = false;
 
         async function loadData() {
+            document.getElementById('load-error').hidden = true;
+            document.getElementById('loading').style.display = 'block';
+            document.getElementById('content').style.display = 'none';
+            // The public demo is intentional; production failures must show an error.
+            if (window.location.hostname === 'andesco.github.io' || window.location.protocol === 'file:') {
+                isPreviewMode = true;
+                renderData(mockData);
+                return;
+            }
             try {
                 const response = await fetch('/api/teams');
-                const data = await response.json();
+                const data = await readApiResponse(response);
 
                 if (response.status === 401 || data.auth_required) {
                     window.location.href = '/';
                     return;
                 }
 
-                if (data.error) {
-                    throw new Error(data.error);
+                if (!response.ok || data.error) {
+                    const error = new Error(data.error || 'CalSnap could not load your teams. Please try again shortly.');
+                    error.title = data.title;
+                    throw error;
                 }
 
                 renderData(data);
             } catch (error) {
-                console.log('Using preview mode with mock data');
-                isPreviewMode = true;
-                renderData(mockData);
+                document.getElementById('loading').style.display = 'none';
+                document.getElementById('load-error-title').textContent = error.title || 'Could not load your teams';
+                document.getElementById('load-error-message').textContent = error.message || 'CalSnap could not reach TeamSnap. Check your connection and try again.';
+                document.getElementById('load-error').hidden = false;
+            }
+        }
+
+        async function readApiResponse(response) {
+            try {
+                return await response.json();
+            } catch {
+                throw new Error('CalSnap could not complete this request. Please try again shortly.');
             }
         }
 
@@ -577,6 +632,8 @@
             // Check if checkbox value has changed from original
             const originalChecked = checkbox.dataset.originalChecked === 'true';
             const currentChecked = checkbox.checked;
+            const status = document.getElementById(`calendar-status-${teamId}`);
+            status.textContent = '';
             const checkboxChanged = currentChecked !== originalChecked;
 
             // Determine if there are any changes
@@ -683,6 +740,7 @@
                             <button onclick="saveTeamSettings('${team.id}')" id="save-btn-${team.id}" class="saved" disabled>✓ Saved</button>
                             <span class="example-text-content">${getExampleText(team, includeOpponent)}</span>
                         </p>
+                        <p class="reminder-status" id="calendar-status-${team.id}" role="status" aria-live="polite"></p>
 
                         <div class="calendar-group">
                             <label>All Events:</label>
@@ -789,6 +847,8 @@
             // Save current values
             const customNameToSave = nameInput.value.trim();
             const currentChecked = checkbox.checked;
+            const status = document.getElementById(`calendar-status-${teamId}`);
+            status.textContent = '';
 
             // Show saving state
             saveBtn.setAttribute('aria-busy', 'true');
@@ -820,9 +880,14 @@
                     })
                 });
 
-                const result = await response.json();
+                const result = await readApiResponse(response);
 
-                if (result.success) {
+                if (response.status === 401 || result.auth_required) {
+                    window.location.href = '/auth';
+                    return;
+                }
+
+                if (response.ok && result.success) {
                     // Update original values to newly saved values
                     nameInput.dataset.originalValue = customNameToSave;
                     checkbox.dataset.originalChecked = currentChecked.toString();
@@ -833,19 +898,14 @@
                     saveBtn.disabled = true;
                     saveBtn.classList.add('saved');
                 } else {
-                    throw new Error('Save failed');
+                    throw new Error(result.error || 'CalSnap could not save your calendar settings. Please try again.');
                 }
             } catch (error) {
-                // Show error state
-                saveBtn.textContent = 'Error';
+                status.textContent = error.message || 'CalSnap could not save your calendar settings. Please try again.';
+                saveBtn.textContent = 'Save';
                 saveBtn.setAttribute('aria-busy', 'false');
                 saveBtn.classList.remove('saved');
-
-                // Reset to Save state after delay
-                setTimeout(() => {
-                    saveBtn.textContent = 'Save';
-                    saveBtn.disabled = false;
-                }, 2500);
+                saveBtn.disabled = false;
             }
         }
 
@@ -894,7 +954,7 @@
                         eventReminderPreference
                     })
                 });
-                const result = await response.json();
+                const result = await readApiResponse(response);
 
                 if (response.status === 401 || result.auth_required) {
                     window.location.href = '/';

@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="calsnap-icon.png" alt="CalSnap Logo" width="128" height="128">
+  <img src="calsnap-icon.svg" alt="CalSnap Logo" width="128" height="128">
 
   <h1>CalSnap<br /><small>Custom TeamSnap Calendars</small></h1>
 </div>
@@ -17,6 +17,8 @@ CalSnap uses the TeamSnap API so that your calendars include:
 - arrival times (minutes early)
 - event notes by team manager or coach
 - venue addresses and map-aware locations when TeamSnap provides valid coordinates
+
+You can also change your personal TeamSnap game and event reminder email preferences directly in CalSnap.
 
 When a venue has valid latitude and longitude values, CalSnap emits the Apple Calendar extension `X-APPLE-STRUCTURED-LOCATION` to ensure Apple Calendar displays the location on a map with the correct title. It also emits the standard `GEO` property, so clients other than Apple Calendar can use the coordinates, with the text `LOCATION` value as a fallback.
 
@@ -81,6 +83,21 @@ Try the [CalSnap settings demo](https://andesco.github.io/calsnap/) to see how y
 </table>
 
 </div>
+
+## Reminder Emails
+
+Use the CalSnap settings page (`/settings`) to change reminder email preferences for each team:
+
+1. Find your team’s **Reminder Emails** section, above **Calendar**.
+2. Choose a preference separately for **Game reminder** and **Event reminders**:
+   - **Use team default** follows the team’s reminder settings.
+   - **Send reminder email** enables your personal reminder emails.
+   - **Don’t send reminder email** turns off your personal reminder emails.
+3. Click **Save** in the **Reminder Emails** section. Changes are saved to TeamSnap.
+
+These settings affect automatic game and event reminders only. Schedule changes and team messages are unaffected.
+
+If CalSnap asks you to reconnect, use **Reconnect TeamSnap** (or visit `/auth`) and approve access, then try saving again. CalSnap requests read and write access so it can load your teams and update your reminder preferences.
 
 
 ## Setup
@@ -175,7 +192,7 @@ If your tokens become stale or are revoked by TeamSnap, the worker detects the i
 
 - **`ALLOWED_USER_EMAIL`**
   - Plain Text
-  - TeamSnap email address authorized to use this calendar service. Only this user can access the service.
+  - Comma-separated TeamSnap email addresses permitted to access settings, for example `owner@example.com,guest@example.com`. A single email still works. The first address owns the shared TeamSnap calendar connection; additional permitted users can access its settings without replacing that connection.
 - **`TEAMSNAP_CLIENT_ID`**
   - Plain Text
   - lient ID from your TeamSnap OAuth application.
