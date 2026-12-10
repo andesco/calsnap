@@ -217,7 +217,7 @@ Wrangler requires Node.js 22 or later. `cf` requires Node.js 22.23, 24.22, or 26
 
 ## Cache Control
 
-CalSnap automatically caches calendar data for 1 hour to improve performance and reduce API calls. You can control caching behavior with URL query parameters:
+CalSnap caches the generated calendar for up to 1 hour to improve performance and reduce API calls. Changes made in TeamSnap, including cancelled games, can take up to an hour to appear in CalSnap. Calendar apps then refresh subscriptions on their own schedule, so a change can take longer to show up in your calendar. You can control caching behavior with URL query parameters:
 
 #### Query Parameters
 
